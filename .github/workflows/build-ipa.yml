@@ -51,14 +51,18 @@ jobs:
       GRADLE_OPTS: -Xmx6g -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=2g
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        persist-credentials: false
-
-    - name: Mark workspace as safe directory
-      run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+    # This public fork has unrelated gitlinks missing from .gitmodules.
+    # Check out the exact Actions commit without recursive checkout or auth cleanup.
+    - name: Checkout exact commit
+      env:
+        BUILD_SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        git init
+        git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+        git fetch --no-recurse-submodules --depth 1 origin "$BUILD_SHA"
+        git checkout --detach FETCH_HEAD
+        test "$(git rev-parse HEAD)" = "$BUILD_SHA"
 
     # MPVKit is referenced by iosApp.xcodeproj as a local Swift package at ../MPVKit.
     # Only this submodule is initialised: several other gitlinks in the index have no
