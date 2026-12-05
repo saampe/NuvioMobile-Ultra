@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/chromecast-hw-transcoding
+      - fix/trakt-pkce-ios
     # None of these can change the iOS framework, so they must not start a three-hour
     # macOS build. Android sources are not on the iOS compile path at all.
     # An allowlist, not a denylist. paths-ignore only skips a run when every changed file
@@ -24,6 +25,9 @@ on:
       - 'iosApp/**'
       - '.github/workflows/build-ipa.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Only the newest commit on a branch is worth building. Without this, a run is started for
 # every push and they all continue in parallel, which on macOS runners bills at ten times the
@@ -51,6 +55,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Mark workspace as safe directory
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -70,9 +75,17 @@ jobs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@v4
 
-    # Fixes: Task :composeApp:generateRuntimeConfigs FAILED
-    - name: Create local.properties
-      run: touch local.properties
+    - name: Configure Trakt Client ID
+      env:
+        TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$TRAKT_CLIENT_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Set the TRAKT_CLIENT_ID repository secret to the Client ID issued by Trakt."
+          exit 1
+        fi
+        umask 077
+        printf 'TRAKT_CLIENT_ID=%s\n' "$TRAKT_CLIENT_ID" > local.properties
 
     # Fail fast with readable Kotlin diagnostics before handing off to xcodebuild,
     # which would otherwise bury compiler errors inside the Gradle build-phase log.
@@ -106,6 +119,11 @@ jobs:
           -maxdepth 1 -name '*.app' -print -quit)"
         if [ -z "$app_path" ]; then
           echo "::error::No .app found in the archive"
+          exit 1
+        fi
+        actual_id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app_path/Info.plist")"
+        if [[ "$actual_id" != 'com.nuvio.enhanced' ]]; then
+          echo "::error::Unexpected Bundle ID in archived app"
           exit 1
         fi
         echo "Packaging $app_path"

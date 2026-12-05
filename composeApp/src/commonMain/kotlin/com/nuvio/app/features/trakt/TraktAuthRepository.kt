@@ -22,7 +22,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlin.random.Random
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.StringResource
@@ -30,7 +31,8 @@ import kotlinx.coroutines.runBlocking
 
 object TraktAuthRepository {
     private const val BASE_URL = "https://api.trakt.tv"
-    private const val AUTHORIZE_URL = "https://trakt.tv/oauth/authorize"
+    private const val AUTH_BASE_URL = "https://auth.trakt.tv"
+    private const val PENDING_LIFETIME_MS = 10 * 60 * 1000L
     private const val API_VERSION = "2"
 
     private val log = Logger.withTag("TraktAuth")
@@ -40,6 +42,8 @@ object TraktAuthRepository {
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val refreshMutex = Mutex()
+    private val callbackMutex = Mutex()
+    private var pendingVerifier: String? = null
 
     private val _uiState = MutableStateFlow(TraktAuthUiState())
     val uiState: StateFlow<TraktAuthUiState> = _uiState.asStateFlow()
@@ -62,6 +66,7 @@ object TraktAuthRepository {
     fun clearLocalState() {
         hasLoaded = false
         authState = TraktAuthState()
+        pendingVerifier = null
         publish()
     }
 
@@ -71,7 +76,7 @@ object TraktAuthRepository {
     }
 
     fun hasRequiredCredentials(): Boolean =
-        TraktConfig.CLIENT_ID.isNotBlank() && TraktConfig.CLIENT_SECRET.isNotBlank()
+        TraktConfig.CLIENT_ID.isNotBlank()
 
     fun onConnectRequested(): String? {
         ensureLoaded()
@@ -80,31 +85,39 @@ object TraktAuthRepository {
             return null
         }
 
-        val oauthState = generateOauthState()
+        val (oauthState, verifier) = runCatching { newTraktOAuthNonce() to newTraktOAuthNonce() }
+            .getOrElse {
+                clearPendingAuthorization()
+                publish(isLoading = false, errorMessage = localizedString(Res.string.trakt_sign_in_complete_failed))
+                return null
+            }
+        pendingVerifier = verifier
         authState = authState.copy(
             pendingAuthorizationState = oauthState,
             pendingAuthorizationStartedAtMillis = TraktPlatformClock.nowEpochMs(),
         )
-        persist()
         publish(
+            isLoading = false,
             statusMessage = localizedString(Res.string.trakt_complete_sign_in_browser),
             errorMessage = null,
         )
 
-        return buildAuthorizationUrl(oauthState)
+        return buildAuthorizationUrl(oauthState, verifier)
     }
 
     fun pendingAuthorizationUrl(): String? {
         ensureLoaded()
         val oauthState = authState.pendingAuthorizationState ?: return null
-        return buildAuthorizationUrl(oauthState)
+        val verifier = pendingVerifier ?: return null
+        if (!isPendingAuthorizationFresh()) return null
+        return buildAuthorizationUrl(oauthState, verifier)
     }
 
     fun onCancelAuthorization() {
         ensureLoaded()
         clearPendingAuthorization()
         persist()
-        publish(statusMessage = null, errorMessage = null)
+        publish(isLoading = false, statusMessage = null, errorMessage = null)
     }
 
     fun onCancelDeviceFlow() {
@@ -117,14 +130,10 @@ object TraktAuthRepository {
 
     fun onAuthCallbackReceived(callbackUrl: String) {
         ensureLoaded()
-        if (!callbackUrl.startsWith("${TraktConfig.REDIRECT_URI}?", ignoreCase = true) &&
-            !callbackUrl.equals(TraktConfig.REDIRECT_URI, ignoreCase = true)
-        ) {
-            return
-        }
+        if (callbackUrl.substringBefore('?').substringBefore('#') != TraktConfig.REDIRECT_URI) return
 
-        scope.launch {
-            completeAuthorizationFromCallback(callbackUrl)
+        scope.launch(Dispatchers.Main.immediate) {
+            callbackMutex.withLock { completeAuthorizationFromCallback(callbackUrl) }
         }
     }
 
@@ -147,7 +156,9 @@ object TraktAuthRepository {
 
     suspend fun refreshUserSettings(): String? {
         ensureLoaded()
+        val profileId = ProfileRepository.activeProfileId
         val headers = authorizedHeaders() ?: return null
+        val accessToken = headers["Authorization"]?.removePrefix("Bearer ")
         val response = runCatching {
             httpGetTextWithHeaders(
                 url = "$BASE_URL/users/settings",
@@ -162,6 +173,7 @@ object TraktAuthRepository {
             json.decodeFromString<TraktUserSettingsResponse>(response)
         }.getOrNull() ?: return null
 
+        if (authState.accessToken != accessToken || ProfileRepository.activeProfileId != profileId) return null
         authState = authState.copy(
             username = parsed.user?.username,
             userSlug = parsed.user?.ids?.slug,
@@ -179,76 +191,56 @@ object TraktAuthRepository {
     }
 
     private suspend fun completeAuthorizationFromCallback(callbackUrl: String) {
-        publish(isLoading = true, errorMessage = null)
+        val verifier = pendingVerifier ?: return
+        val expectedState = authState.pendingAuthorizationState ?: return
+        val profileId = ProfileRepository.activeProfileId
+        val parsedUrl = runCatching { Url(callbackUrl) }.getOrNull() ?: return
+        val callbackState = parsedUrl.parameters.getAll("state")?.singleOrNull()
 
-        val parsedUrl = runCatching { Url(callbackUrl) }
-            .onFailure {
-                log.w { "Invalid Trakt callback URL: ${it.message}" }
-            }
-            .getOrNull()
-
-        if (parsedUrl == null) {
-            clearPendingAuthorization()
-            persist()
-            publish(
-                isLoading = false,
-                errorMessage = localizedString(Res.string.trakt_invalid_callback),
-            )
+        // Ignore unsolicited or stale callbacks without consuming a valid pending login.
+        if (callbackState != expectedState) return
+        if (!isPendingAuthorizationFresh()) {
+            finishAuthorizationError(Res.string.trakt_invalid_callback_state)
             return
         }
-
-        val errorCode = parsedUrl.parameters["error"]
-        if (!errorCode.isNullOrBlank()) {
-            val errorDescription = parsedUrl.parameters["error_description"]
-                ?: localizedString(Res.string.trakt_authorization_denied)
-            clearPendingAuthorization()
-            persist()
-            publish(
-                isLoading = false,
-                errorMessage = errorDescription,
-            )
+        if (!parsedUrl.parameters["error"].isNullOrBlank()) {
+            finishAuthorizationError(Res.string.trakt_authorization_denied)
             return
         }
-
-        val code = parsedUrl.parameters["code"].orEmpty().trim()
+        val code = parsedUrl.parameters.getAll("code")?.singleOrNull().orEmpty()
         if (code.isBlank()) {
-            clearPendingAuthorization()
-            persist()
-            publish(
-                isLoading = false,
-                errorMessage = localizedString(Res.string.trakt_missing_auth_code),
-            )
+            finishAuthorizationError(Res.string.trakt_missing_auth_code)
             return
         }
 
-        val expectedState = authState.pendingAuthorizationState
-        val callbackState = parsedUrl.parameters["state"].orEmpty().trim()
-        if (!expectedState.isNullOrBlank() && callbackState != expectedState) {
-            clearPendingAuthorization()
-            persist()
-            publish(
-                isLoading = false,
-                errorMessage = localizedString(Res.string.trakt_invalid_callback_state),
-            )
-            return
-        }
-
-        exchangeAuthorizationCode(code)
+        publish(isLoading = true, errorMessage = null)
+        exchangeAuthorizationCode(code, verifier, expectedState, profileId)
     }
 
-    private suspend fun exchangeAuthorizationCode(code: String) {
+    private fun finishAuthorizationError(message: StringResource) {
+        clearPendingAuthorization()
+        persist()
+        publish(isLoading = false, statusMessage = null, errorMessage = localizedString(message))
+    }
+
+    private fun isPendingAuthorizationFresh(): Boolean {
+        val startedAt = authState.pendingAuthorizationStartedAtMillis ?: return false
+        return TraktPlatformClock.nowEpochMs() - startedAt in 0L..PENDING_LIFETIME_MS
+    }
+
+    private suspend fun exchangeAuthorizationCode(code: String, verifier: String, state: String, profileId: Int) {
         val body = json.encodeToString(
             TraktAuthorizationCodeRequest(
                 code = code,
+                codeVerifier = verifier,
                 clientId = TraktConfig.CLIENT_ID,
-                clientSecret = TraktConfig.CLIENT_SECRET,
                 redirectUri = TraktConfig.REDIRECT_URI,
             ),
         )
 
         val response = runCatching {
             httpPostJsonWithHeaders(
-                url = "$BASE_URL/oauth/token",
+                url = "$AUTH_BASE_URL/oauth/token",
                 body = body,
                 headers = emptyMap(),
             )
@@ -257,43 +249,43 @@ object TraktAuthRepository {
             log.w { "Failed to exchange Trakt auth code: ${error.message}" }
         }.getOrNull()
 
+        if (ProfileRepository.activeProfileId != profileId || authState.pendingAuthorizationState != state ||
+            pendingVerifier != verifier
+        ) return
+
         if (response == null) {
-            clearPendingAuthorization()
-            persist()
-            publish(isLoading = false, errorMessage = localizedString(Res.string.trakt_sign_in_complete_failed))
+            finishAuthorizationError(Res.string.trakt_sign_in_complete_failed)
             return
         }
 
         val parsed = runCatching {
-            json.decodeFromString<TraktTokenResponse>(response)
+            json.decodeFromString<TraktTokenResponse>(response).takeIf { it.isValid() }
         }.getOrNull()
 
         if (parsed == null) {
-            clearPendingAuthorization()
-            persist()
-            publish(isLoading = false, errorMessage = localizedString(Res.string.trakt_invalid_token_response))
+            finishAuthorizationError(Res.string.trakt_invalid_token_response)
             return
         }
 
+        clearPendingAuthorization()
         authState = authState.copy(
             accessToken = parsed.accessToken,
             refreshToken = parsed.refreshToken,
             tokenType = parsed.tokenType,
             createdAt = parsed.createdAt,
             expiresIn = parsed.expiresIn,
-            pendingAuthorizationState = null,
-            pendingAuthorizationStartedAtMillis = null,
         )
         persist()
-        refreshUserSettings()
         publish(
             isLoading = false,
             statusMessage = localizedString(Res.string.trakt_connected_status),
             errorMessage = null,
         )
+        refreshUserSettings()
     }
 
     private suspend fun disconnect() {
+        clearPendingAuthorization()
         publish(isLoading = true, errorMessage = null)
 
         val token = authState.accessToken?.takeIf { it.isNotBlank() }
@@ -302,12 +294,11 @@ object TraktAuthRepository {
                 TraktRevokeRequest(
                     token = token,
                     clientId = TraktConfig.CLIENT_ID,
-                    clientSecret = TraktConfig.CLIENT_SECRET,
                 ),
             )
             runCatching {
                 httpPostJsonWithHeaders(
-                    url = "$BASE_URL/oauth/revoke",
+                    url = "$AUTH_BASE_URL/oauth/revoke",
                     body = body,
                     headers = emptyMap(),
                 )
@@ -341,7 +332,6 @@ object TraktAuthRepository {
             TraktRefreshTokenRequest(
                 refreshToken = refreshToken,
                 clientId = TraktConfig.CLIENT_ID,
-                clientSecret = TraktConfig.CLIENT_SECRET,
                 redirectUri = TraktConfig.REDIRECT_URI,
             ),
         )
@@ -349,7 +339,7 @@ object TraktAuthRepository {
         val response = runCatching {
             httpRequestRaw(
                 method = "POST",
-                url = "$BASE_URL/oauth/token",
+                url = "$AUTH_BASE_URL/oauth/token",
                 body = body,
                 headers = mapOf(
                     "Accept" to "application/json",
@@ -365,9 +355,9 @@ object TraktAuthRepository {
             return@withLock false
         }
 
-        when (traktTokenRefreshResponseAction(response.status)) {
+        when (traktTokenRefreshResponseAction(response.status, response.body)) {
             TraktTokenRefreshResponseAction.INVALIDATE -> {
-                log.w { "Trakt rejected the refresh token with HTTP 400; clearing local credentials" }
+                log.w { "Trakt rejected the refresh grant; clearing local credentials" }
                 invalidateCredentials(profileId)
                 return@withLock false
             }
@@ -381,7 +371,7 @@ object TraktAuthRepository {
         }
 
         val parsed = runCatching {
-            json.decodeFromString<TraktTokenResponse>(response.body)
+            json.decodeFromString<TraktTokenResponse>(response.body).takeIf { it.isValid() }
         }.getOrNull() ?: return@withLock false
 
         authState = authState.copy(
@@ -397,6 +387,7 @@ object TraktAuthRepository {
     }
 
     private suspend fun invalidateCredentials(profileId: Int) {
+        clearPendingAuthorization()
         authState = TraktAuthState()
         persist()
         publish(
@@ -419,10 +410,12 @@ object TraktAuthRepository {
                     TraktAuthState()
                 }
         }
-        publish(statusMessage = null, errorMessage = null)
+        clearPendingAuthorization()
+        publish(isLoading = false, statusMessage = null, errorMessage = null)
     }
 
     private fun clearPendingAuthorization() {
+        pendingVerifier = null
         authState = authState.copy(
             pendingAuthorizationState = null,
             pendingAuthorizationStartedAtMillis = null,
@@ -461,21 +454,19 @@ object TraktAuthRepository {
     }
 
     private fun persist() {
-        TraktAuthStorage.savePayload(json.encodeToString(authState))
+        TraktAuthStorage.savePayload(
+            json.encodeToString(authState.copy(pendingAuthorizationState = null, pendingAuthorizationStartedAtMillis = null)),
+        )
     }
 
-    private fun buildAuthorizationUrl(state: String): String {
+    private fun buildAuthorizationUrl(state: String, verifier: String): String {
         val responseType = "code"
         val encodedClientId = TraktConfig.CLIENT_ID.encodeURLParameter()
         val encodedRedirectUri = TraktConfig.REDIRECT_URI.encodeURLParameter()
         val encodedState = state.encodeURLParameter()
-        return "$AUTHORIZE_URL?response_type=$responseType&client_id=$encodedClientId&redirect_uri=$encodedRedirectUri&state=$encodedState"
-    }
-
-    private fun generateOauthState(): String {
-        val nowPart = TraktPlatformClock.nowEpochMs().toString(16)
-        val randomPart = Random.nextLong().toULong().toString(16)
-        return "$nowPart$randomPart"
+        return "$AUTH_BASE_URL/oauth/authorize?response_type=$responseType&client_id=$encodedClientId" +
+            "&redirect_uri=$encodedRedirectUri&state=$encodedState" +
+            "&code_challenge=${traktPkceChallenge(verifier)}&code_challenge_method=S256"
     }
 
     private fun isTokenExpiredOrExpiring(state: TraktAuthState): Boolean {
@@ -494,8 +485,10 @@ internal enum class TraktTokenRefreshResponseAction {
     TRANSIENT_FAILURE,
 }
 
-internal fun traktTokenRefreshResponseAction(status: Int): TraktTokenRefreshResponseAction = when {
-    status == 400 -> TraktTokenRefreshResponseAction.INVALIDATE
+internal fun traktTokenRefreshResponseAction(status: Int, body: String = ""): TraktTokenRefreshResponseAction = when {
+    status in listOf(400, 401) && runCatching {
+        Json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.content
+    }.getOrNull() == "invalid_grant" -> TraktTokenRefreshResponseAction.INVALIDATE
     status in 200..299 -> TraktTokenRefreshResponseAction.ACCEPT
     else -> TraktTokenRefreshResponseAction.TRANSIENT_FAILURE
 }
@@ -503,8 +496,8 @@ internal fun traktTokenRefreshResponseAction(status: Int): TraktTokenRefreshResp
 @Serializable
 private data class TraktAuthorizationCodeRequest(
     @SerialName("code") val code: String,
+    @SerialName("code_verifier") val codeVerifier: String,
     @SerialName("client_id") val clientId: String,
-    @SerialName("client_secret") val clientSecret: String,
     @SerialName("redirect_uri") val redirectUri: String,
     @SerialName("grant_type") val grantType: String = "authorization_code",
 )
@@ -513,7 +506,6 @@ private data class TraktAuthorizationCodeRequest(
 private data class TraktRefreshTokenRequest(
     @SerialName("refresh_token") val refreshToken: String,
     @SerialName("client_id") val clientId: String,
-    @SerialName("client_secret") val clientSecret: String,
     @SerialName("redirect_uri") val redirectUri: String,
     @SerialName("grant_type") val grantType: String = "refresh_token",
 )
@@ -522,7 +514,6 @@ private data class TraktRefreshTokenRequest(
 private data class TraktRevokeRequest(
     @SerialName("token") val token: String,
     @SerialName("client_id") val clientId: String,
-    @SerialName("client_secret") val clientSecret: String,
 )
 
 @Serializable
@@ -532,7 +523,9 @@ private data class TraktTokenResponse(
     @SerialName("token_type") val tokenType: String,
     @SerialName("expires_in") val expiresIn: Int,
     @SerialName("created_at") val createdAt: Long,
-)
+) {
+    fun isValid(): Boolean = accessToken.isNotBlank() && refreshToken.isNotBlank() && expiresIn > 0 && createdAt > 0
+}
 
 @Serializable
 private data class TraktUserSettingsResponse(
