@@ -91,11 +91,8 @@ jobs:
         umask 077
         printf 'TRAKT_CLIENT_ID=%s\n' "$TRAKT_CLIENT_ID" > local.properties
 
-    # Fail fast with readable Kotlin diagnostics before handing off to xcodebuild,
-    # which would otherwise bury compiler errors inside the Gradle build-phase log.
-    - name: Compile Kotlin iOS framework
-      run: ./gradlew :composeApp:linkReleaseFrameworkIosArm64
-
+    # Xcode's build phase links the Kotlin framework itself. Pre-linking it in a
+    # separate Gradle invocation caused an additional release link during archive.
     # There is no Podfile in this project: iosApp.xcodeproj is built directly, and its
     # build phase invokes :composeApp:embedAndSignAppleFrameworkForXcode itself.
     - name: Archive app (unsigned)
@@ -103,6 +100,7 @@ jobs:
         xcodebuild \
           -project iosApp/iosApp.xcodeproj \
           -scheme iosApp \
+          -jobs 2 \
           -configuration Release \
           -derivedDataPath ios-build/DerivedData \
           -destination 'generic/platform=iOS' \
