@@ -6,6 +6,7 @@ import OpenGLES
 import Darwin
 #endif
 import AVFoundation
+import AVKit
 import Libmpv
 import ComposeApp
 
@@ -119,48 +120,48 @@ final class MPVPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
     }
 
     // Audio tracks
-    func getAudioTrackCount() -> Int32 { Int32(playerVC?.audioTracks.count ?? 0) }
+    func getAudioTrackCount() -> Int32 { Int32(playerVC?.playerTracks(.audible).count ?? 0) }
     func getAudioTrackIndex(at: Int32) -> Int32 {
-        guard let t = playerVC?.audioTracks, Int(at) < t.count else { return 0 }
+        guard at >= 0, let t = playerVC?.playerTracks(.audible), Int(at) < t.count else { return 0 }
         return Int32(t[Int(at)].index)
     }
     func getAudioTrackId(at: Int32) -> String {
-        guard let t = playerVC?.audioTracks, Int(at) < t.count else { return "0" }
+        guard at >= 0, let t = playerVC?.playerTracks(.audible), Int(at) < t.count else { return "0" }
         return "\(t[Int(at)].id)"
     }
     func getAudioTrackLabel(at: Int32) -> String {
-        guard let t = playerVC?.audioTracks, Int(at) < t.count else { return "" }
+        guard at >= 0, let t = playerVC?.playerTracks(.audible), Int(at) < t.count else { return "" }
         return t[Int(at)].title
     }
     func getAudioTrackLang(at: Int32) -> String {
-        guard let t = playerVC?.audioTracks, Int(at) < t.count else { return "" }
+        guard at >= 0, let t = playerVC?.playerTracks(.audible), Int(at) < t.count else { return "" }
         return t[Int(at)].lang
     }
     func isAudioTrackSelected(at: Int32) -> Bool {
-        guard let t = playerVC?.audioTracks, Int(at) < t.count else { return false }
+        guard at >= 0, let t = playerVC?.playerTracks(.audible), Int(at) < t.count else { return false }
         return t[Int(at)].selected
     }
 
     // Subtitle tracks
-    func getSubtitleTrackCount() -> Int32 { Int32(playerVC?.subtitleTracks.count ?? 0) }
+    func getSubtitleTrackCount() -> Int32 { Int32(playerVC?.playerTracks(.legible).count ?? 0) }
     func getSubtitleTrackIndex(at: Int32) -> Int32 {
-        guard let t = playerVC?.subtitleTracks, Int(at) < t.count else { return 0 }
+        guard at >= 0, let t = playerVC?.playerTracks(.legible), Int(at) < t.count else { return 0 }
         return Int32(t[Int(at)].index)
     }
     func getSubtitleTrackId(at: Int32) -> String {
-        guard let t = playerVC?.subtitleTracks, Int(at) < t.count else { return "0" }
+        guard at >= 0, let t = playerVC?.playerTracks(.legible), Int(at) < t.count else { return "0" }
         return "\(t[Int(at)].id)"
     }
     func getSubtitleTrackLabel(at: Int32) -> String {
-        guard let t = playerVC?.subtitleTracks, Int(at) < t.count else { return "" }
+        guard at >= 0, let t = playerVC?.playerTracks(.legible), Int(at) < t.count else { return "" }
         return t[Int(at)].title
     }
     func getSubtitleTrackLang(at: Int32) -> String {
-        guard let t = playerVC?.subtitleTracks, Int(at) < t.count else { return "" }
+        guard at >= 0, let t = playerVC?.playerTracks(.legible), Int(at) < t.count else { return "" }
         return t[Int(at)].lang
     }
     func isSubtitleTrackSelected(at: Int32) -> Bool {
-        guard let t = playerVC?.subtitleTracks, Int(at) < t.count else { return false }
+        guard at >= 0, let t = playerVC?.playerTracks(.legible), Int(at) < t.count else { return false }
         return t[Int(at)].selected
     }
 
@@ -206,7 +207,10 @@ final class MPVPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
     func getPlaybackSpeed() -> Float { playerVC?.currentSpeed ?? 1.0 }
     func getVideoWidth() -> Int32 { Int32(playerVC?.currentVideoWidth ?? 0) }
     func getVideoHeight() -> Int32 { Int32(playerVC?.currentVideoHeight ?? 0) }
-    func getErrorMessage() -> String { playerVC?.currentErrorMessage ?? "" }
+    func getErrorMessage() -> String {
+        guard let playerVC, !playerVC.airPlayOwnsTransport else { return "" }
+        return playerVC.currentErrorMessage
+    }
 
     func destroy() {
         playerVC?.destroyPlayer()
@@ -322,6 +326,22 @@ final class MPVPlayerViewController: UIViewController {
     private var recentPlaybackLogs: [String] = []
     private var activeRequestHeaders: [String: String] = [:]
     private var hasLoadedCurrentFile: Bool = false
+
+    // Only the foreground, full-size MPV surface may own an AirPlay session.
+    fileprivate static weak var currentAirPlayOwner: MPVPlayerViewController?
+    private var airPlaySource: URL?
+    private var nativeAirPlay: NativeAirPlaySession?
+    private var airPlayAttempted = false
+    private var airPlayPickerPresenting = false
+    private var nativeOwnsPlayback = false
+    private var nativeExternalActive = false
+    private var nativeWantsPlay = false
+    private var nativeEnded = false
+    private var nativeRate: Float = 1
+    private var suspendedNativePlayIntent: Bool?
+    private var airPlayStatusLabel: UILabel?
+    private var airPlayStatusTimeout: DispatchWorkItem?
+    fileprivate var airPlayOwnsTransport: Bool { nativeOwnsPlayback || nativeEnded }
 
     // Cached track lists
     var audioTracks: [TrackInfo] = []
@@ -785,9 +805,17 @@ final class MPVPlayerViewController: UIViewController {
                                                name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(enterForeground),
                                                name: UIApplication.willEnterForegroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(airPlayRouteDidChange(_:)),
+                                               name: AVAudioSession.routeChangeNotification, object: nil)
     }
 
     @objc private func enterBackground() {
+        // A selected AirPlay receiver uses the existing background-audio capability.
+        if nativeExternalActive { return }
+        if nativeAirPlay != nil {
+            if nativeOwnsPlayback { returnNativePlaybackToMPV() }
+            else { clearNativeAirPlay() }
+        }
         guard mpv != nil else { return }
 #if targetEnvironment(simulator)
         stopRenderPump()
@@ -797,6 +825,12 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     @objc private func enterForeground() {
+        if airPlayOwnsTransport { return }
+        if let intent = suspendedNativePlayIntent {
+            suspendedNativePlayIntent = nil
+            if intent { playPlayback() }
+            return
+        }
         guard mpv != nil else { return }
         setStringProperty("vid", "auto")
 #if targetEnvironment(simulator)
@@ -826,6 +860,9 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     private func queueLoad(_ request: PendingLoadRequest) {
+        clearNativeAirPlay()
+        airPlaySource = nil
+        airPlayAttempted = false
         pendingLoadRequest = request
         attemptStartPendingLoad()
     }
@@ -864,6 +901,12 @@ final class MPVPlayerViewController: UIViewController {
         durationMs = 0
         positionMs = 0
         bufferedMs = 0
+        if !embeddedPreviewMode {
+            Self.currentAirPlayOwner = self
+            airPlaySource = AirPlaySource.directURL(
+                request.urlString, audioURL: request.audioUrl, headers: request.requestHeaders
+            )
+        }
         command("loadfile", args: [request.urlString, "replace"])
         if let audioUrl = request.audioUrl, !audioUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
@@ -900,6 +943,18 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func playPlayback() {
+        if nativeOwnsPlayback, let session = nativeAirPlay {
+            nativeWantsPlay = true
+            if #available(iOS 16.0, *) { session.player.defaultRate = nativeRate }
+            session.setPlaying(true)
+            refreshPlaybackState()
+            return
+        }
+        if nativeEnded {
+            nativeEnded = false
+            seekToMs(0)
+            airPlayAttempted = false
+        }
         guard mpv != nil else { return }
 #if targetEnvironment(simulator)
         startRenderPump()
@@ -914,6 +969,12 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func pausePlayback() {
+        if nativeOwnsPlayback, let session = nativeAirPlay {
+            nativeWantsPlay = false
+            session.setPlaying(false)
+            refreshPlaybackState()
+            return
+        }
         guard mpv != nil else { return }
         setFlag("pause", true)
         isPlayerPlaying = false
@@ -928,12 +989,22 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func seekToMs(_ ms: Int64) {
+        if nativeOwnsPlayback {
+            seekNative(to: Double(ms) / 1000)
+            return
+        }
+        if nativeEnded { nativeEnded = false }
         guard mpv != nil else { return }
         let seconds = Double(ms) / 1000.0
         command("seek", args: [String(format: "%.3f", seconds), "absolute"])
     }
 
     func seekByMs(_ ms: Int64, exact: Bool = false) {
+        if nativeOwnsPlayback {
+            guard let seconds = nativeAirPlay?.player.currentTime().seconds, seconds.isFinite else { return }
+            seekNative(to: seconds + Double(ms) / 1000)
+            return
+        }
         guard mpv != nil else { return }
         let seconds = Double(ms) / 1000.0
         let seekMode = exact ? "relative+exact" : "relative"
@@ -941,6 +1012,8 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func retryPlayback() {
+        if nativeOwnsPlayback { returnNativePlaybackToMPV() }
+        nativeEnded = false
         guard mpv != nil else { return }
         if let path = getString("path") {
             clearPlaybackError()
@@ -1028,12 +1101,20 @@ final class MPVPlayerViewController: UIViewController {
     private static let streamCacheBytes = 64 * 1024 * 1024
 
     func setSpeed(_ speed: Float) {
+        if speed.isFinite && speed > 0 {
+            nativeRate = speed
+            if nativeOwnsPlayback, let player = nativeAirPlay?.player {
+                if #available(iOS 16.0, *) { player.defaultRate = speed }
+                if player.rate != 0 { player.rate = speed }
+            }
+        }
         guard mpv != nil else { return }
         var s = Double(speed)
         mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &s)
     }
 
     func setMuted(_ muted: Bool) {
+        if nativeOwnsPlayback { nativeAirPlay?.player.isMuted = muted }
         guard mpv != nil else { return }
         setFlag("mute", muted)
     }
@@ -1053,6 +1134,10 @@ final class MPVPlayerViewController: UIViewController {
     func setEmbeddedPreviewMode(_ enabled: Bool) {
         guard embeddedPreviewMode != enabled else { return }
         embeddedPreviewMode = enabled
+        if enabled {
+            clearNativeAirPlay()
+            if Self.currentAirPlayOwner === self { Self.currentAirPlayOwner = nil }
+        }
         refreshImmersiveSystemUI()
     }
 
@@ -1074,12 +1159,14 @@ final class MPVPlayerViewController: UIViewController {
     // MARK: - Track selection
 
     func selectAudio(_ trackId: Int) {
+        if nativeOwnsPlayback { nativeAirPlay?.selectTrack(trackId, for: .audible); return }
         guard mpv != nil else { return }
         var id = Int64(trackId)
         mpv_set_property(mpv, "aid", MPV_FORMAT_INT64, &id)
     }
 
     func selectSubtitle(_ trackId: Int) {
+        if nativeOwnsPlayback { nativeAirPlay?.selectTrack(trackId < 0 ? nil : trackId, for: .legible); return }
         guard mpv != nil else { return }
         if trackId < 0 {
             setStringProperty("sid", "no")
@@ -1090,6 +1177,10 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func addSubtitleUrl(_ url: String) {
+        if nativeOwnsPlayback {
+            showAirPlayStatus("AirPlay uses subtitles included in the stream.")
+            return
+        }
         guard mpv != nil else { return }
         command("sub-add", args: [url, "select"])
     }
@@ -1115,6 +1206,7 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func removeExternalSubtitles() {
+        if nativeOwnsPlayback { return }
         guard mpv != nil else { return }
         let count = getInt("track-list/count")
         for i in stride(from: count - 1, through: 0, by: -1) {
@@ -1129,6 +1221,7 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func removeExternalSubtitlesAndSelect(_ trackId: Int) {
+        if nativeOwnsPlayback { selectSubtitle(trackId); return }
         guard mpv != nil else { return }
         let count = getInt("track-list/count")
         for i in stride(from: count - 1, through: 0, by: -1) {
@@ -1198,6 +1291,11 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func destroyPlayer() {
+        if Self.currentAirPlayOwner === self { Self.currentAirPlayOwner = nil }
+        clearNativeAirPlay()
+        airPlaySource = nil
+        airPlayStatusTimeout?.cancel()
+        airPlayStatusLabel?.removeFromSuperview()
         NotificationCenter.default.removeObserver(self)
 #if targetEnvironment(simulator)
         stopRenderPump()
@@ -1221,10 +1319,17 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     private func activateAudioSessionForPlayback() {
+        // MPV state updates must not reset the route-sharing policy during a handoff.
+        guard nativeAirPlay == nil, !airPlayPickerPresenting else { return }
+        if embeddedPreviewMode, let owner = Self.currentAirPlayOwner, owner !== self { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback)
-            try session.setActive(true)
+            if !embeddedPreviewMode {
+                try NativeAirPlaySession.configureVideoAudioSession()
+            } else {
+                try session.setCategory(.playback, mode: .moviePlayback)
+                try session.setActive(true)
+            }
         } catch {
             print("[NowPlaying] Failed to activate audio session: \(error)")
         }
@@ -1238,11 +1343,218 @@ final class MPVPlayerViewController: UIViewController {
         }
     }
 
+    fileprivate func prepareAirPlayPicker() {
+        airPlayPickerPresenting = true
+        guard nativeAirPlay == nil else { return }
+        // The session policy must be set before the system presents its routes.
+        // Merely opening/cancelling the picker never touches the playback transport.
+        try? NativeAirPlaySession.configureVideoAudioSession()
+    }
+
+    fileprivate func finishAirPlayPicker() {
+        airPlayPickerPresenting = false
+        if nativeAirPlay == nil { airPlayAttempted = false }
+        tryAirPlayForCurrentRoute()
+    }
+
+    @objc private func airPlayRouteDidChange(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, Self.currentAirPlayOwner === self else { return }
+            if NativeAirPlaySession.hasAirPlayAudioRoute {
+                self.tryAirPlayForCurrentRoute()
+            } else if self.nativeAirPlay == nil {
+                self.airPlayAttempted = false
+            }
+        }
+    }
+
+    private func tryAirPlayForCurrentRoute() {
+        guard !embeddedPreviewMode, Self.currentAirPlayOwner === self,
+              isViewLoaded, view.window != nil,
+              UIApplication.shared.applicationState != .background,
+              NativeAirPlaySession.hasAirPlayAudioRoute,
+              !airPlayAttempted, nativeAirPlay == nil, !nativeEnded,
+              hasLoadedCurrentFile || !currentErrorMessage.isEmpty,
+              !getFlag("eof-reached") else { return }
+        airPlayAttempted = true
+        guard let airPlaySource else {
+            showAirPlayStatus("AirPlay: this stream needs the local player.")
+            return
+        }
+
+        let session = NativeAirPlaySession()
+        nativeAirPlay = session
+        session.onEvent = { [weak self, weak session] event in
+            guard let self, let session, self.nativeAirPlay === session else { return }
+            self.handleAirPlayEvent(event)
+        }
+        session.start(url: airPlaySource) { [weak self, weak session] in
+            guard let self, let session, self.nativeAirPlay === session,
+                  Self.currentAirPlayOwner === self, let mpv = self.mpv,
+                  !self.embeddedPreviewMode, !self.getFlag("eof-reached"),
+                  UIApplication.shared.applicationState != .background else { return nil }
+
+            self.refreshPlaybackState()
+            let position = self.getDouble("time-pos")
+            let duration = self.getDouble("duration")
+            let shouldPlay = !self.getFlag("pause")
+            // Confirm MPV is paused before the second engine may emit sound.
+            var pauseFlag: Int32 = 1
+            guard mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag) >= 0 else { return nil }
+
+            self.nativeOwnsPlayback = true
+            self.nativeWantsPlay = shouldPlay
+            self.nativeEnded = false
+            session.player.isMuted = self.getFlag("mute")
+            if #available(iOS 16.0, *) { session.player.defaultRate = self.nativeRate }
+            self.isPlayerLoading = true
+            self.isPlayerPlaying = false
+            return (duration.isFinite && duration > 0 && position.isFinite ? max(0, position) : nil, shouldPlay)
+        }
+    }
+
+    private func handleAirPlayEvent(_ event: NativeAirPlaySession.Event) {
+        switch event {
+        case .activated:
+            nativeExternalActive = true
+            refreshNativePlaybackState()
+            showAirPlayStatus("AirPlay")
+        case .ended:
+            refreshNativePlaybackState()
+            clearNativeAirPlay()
+            nativeEnded = true
+            isPlayerPlaying = false
+            isPlayerLoading = false
+            isPlayerEnded = true
+            syncNowPlayingPlaybackState(isPlaying: false)
+        case .intentChanged(let shouldPlay):
+            nativeWantsPlay = shouldPlay
+        case .disconnected:
+            returnNativePlaybackToMPV()
+            if !NativeAirPlaySession.hasAirPlayAudioRoute { airPlayAttempted = false }
+        case .failed:
+            returnNativePlaybackToMPV()
+            showAirPlayStatus("AirPlay unavailable for this stream. Using the local player.")
+        }
+    }
+
+    private func returnNativePlaybackToMPV() {
+        let resume = nativeOwnsPlayback
+        let wantsPlay = nativeWantsPlay
+        let isFinite = (nativeAirPlay?.player.currentItem?.duration.seconds).map { $0.isFinite && $0 > 0 } ?? false
+        let exactPosition = nativeAirPlay?.player.currentTime().seconds
+        let shouldTransferPosition = nativeExternalActive && isFinite
+        // Stop the second engine before changing MPV's pause flag.
+        clearNativeAirPlay()
+        guard resume else { return }
+        if shouldTransferPosition,
+           let exactPosition, let ms = AirPlaySource.milliseconds(exactPosition),
+           !getFlag("eof-reached") {
+            seekToMs(ms)
+        }
+        if UIApplication.shared.applicationState == .background {
+            suspendedNativePlayIntent = wantsPlay
+            pausePlayback()
+        } else if wantsPlay {
+            playPlayback()
+        } else {
+            pausePlayback()
+        }
+        refreshPlaybackState()
+        refreshTracks()
+    }
+
+    private func clearNativeAirPlay() {
+        nativeAirPlay?.onEvent = nil
+        nativeAirPlay?.stop()
+        nativeAirPlay = nil
+        nativeOwnsPlayback = false
+        nativeExternalActive = false
+        nativeWantsPlay = false
+        nativeEnded = false
+    }
+
+    private func seekNative(to seconds: Double) {
+        guard nativeExternalActive, let player = nativeAirPlay?.player,
+              let duration = player.currentItem?.duration.seconds,
+              duration.isFinite, duration > 0, seconds.isFinite else { return }
+        let target = CMTime(seconds: min(max(seconds, 0), duration), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func refreshNativePlaybackState() {
+        guard let player = nativeAirPlay?.player else { return }
+        guard nativeExternalActive else {
+            // Do not publish a transient zero while AVPlayer is preparing its initial seek.
+            isPlayerLoading = true
+            isPlayerPlaying = false
+            return
+        }
+        let current = player.currentTime().seconds
+        let item = player.currentItem
+        let nativeDuration = item?.duration.seconds ?? .nan
+        durationMs = AirPlaySource.milliseconds(nativeDuration) ?? 0
+        positionMs = AirPlaySource.milliseconds(current) ?? 0
+        bufferedMs = item?.loadedTimeRanges.compactMap { value -> Int64? in
+            let range = value.timeRangeValue
+            return CMTimeRangeContainsTime(range, time: player.currentTime())
+                ? AirPlaySource.milliseconds(CMTimeRangeGetEnd(range).seconds)
+                : nil
+        }.max() ?? positionMs
+        currentSpeed = nativeRate
+        isPlayerEnded = false
+        isPlayerLoading = !nativeExternalActive || (nativeWantsPlay && player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        isPlayerPlaying = nativeWantsPlay && nativeExternalActive && player.timeControlStatus != .paused
+        syncNowPlayingPlaybackState(isPlaying: isPlayerPlaying)
+    }
+
+    fileprivate func playerTracks(_ characteristic: AVMediaCharacteristic) -> [TrackInfo] {
+        if nativeEnded { return [] }
+        guard nativeOwnsPlayback, let session = nativeAirPlay else {
+            return characteristic == .audible ? audioTracks : subtitleTracks
+        }
+        return session.tracks(characteristic).enumerated().map { index, track in
+            TrackInfo(index: index, id: track.id, type: characteristic == .audible ? "audio" : "sub",
+                      title: track.name, lang: track.language ?? "", selected: track.selected)
+        }
+    }
+
+    private func showAirPlayStatus(_ message: String) {
+        guard isViewLoaded, view.window != nil else { return }
+        airPlayStatusTimeout?.cancel()
+        airPlayStatusLabel?.removeFromSuperview()
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.text = message
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.font = .preferredFont(forTextStyle: .callout)
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.82)
+        label.textColor = .white
+        label.isUserInteractionEnabled = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            label.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -42),
+            label.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.85),
+        ])
+        airPlayStatusLabel = label
+        UIAccessibility.post(notification: .announcement, argument: message)
+        let work = DispatchWorkItem { [weak self, weak label] in
+            label?.removeFromSuperview()
+            self?.airPlayStatusLabel = nil
+        }
+        airPlayStatusTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
     // MARK: - State Update
 
     /// Lightweight state refresh — called by Kotlin polling (every 250ms).
     /// Only reads cheap scalar properties; does NOT re-enumerate tracks.
     func refreshPlaybackState() {
+        if nativeOwnsPlayback { refreshNativePlaybackState(); return }
+        if nativeEnded { return }
         guard mpv != nil else { return }
         let duration = getDouble("duration")
         let position = getDouble("time-pos")
@@ -1294,7 +1606,7 @@ final class MPVPlayerViewController: UIViewController {
     /// Full state + track refresh — called from MPV event loop on property changes.
     func updateState() {
         refreshPlaybackState()
-        refreshTracks()
+        if !airPlayOwnsTransport { refreshTracks() }
     }
 
     private func refreshTracks() {
@@ -1532,6 +1844,7 @@ final class MPVPlayerViewController: UIViewController {
 #endif
                         self.publishNowPlayingForPlaybackSession()
                         self.logCurrentAudioOutput()
+                        self.tryAirPlayForCurrentRoute()
                     }
                 case MPV_EVENT_PLAYBACK_RESTART:
                     DispatchQueue.main.async {
@@ -1707,11 +2020,48 @@ final class MPVPlayerViewController: UIViewController {
     }
 }
 
+// The user taps Apple's real control; no private subview traversal.
+private final class AirPlayRouteControl: AVRoutePickerView, AVRoutePickerViewDelegate {
+    var observer: (any NuvioAirPlayPickerObserver)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        delegate = self
+    }
+
+    func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        observer?.onPresentingChanged(presenting: true)
+        MPVPlayerViewController.currentAirPlayOwner?.prepareAirPlayPicker()
+    }
+
+    func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        MPVPlayerViewController.currentAirPlayOwner?.finishAirPlayPicker()
+        observer?.onPresentingChanged(presenting: false)
+    }
+}
+
 // MARK: - Bridge Creator (implements Kotlin protocol)
 
 final class MPVPlayerBridgeCreator: NSObject, NuvioPlayerBridgeCreator {
     func createBridge() -> any NuvioPlayerBridge {
         return MPVPlayerBridgeImpl()
+    }
+
+    func createAirPlayRoutePicker(observer: any NuvioAirPlayPickerObserver) -> UIView {
+        let picker = AirPlayRouteControl(frame: .zero)
+        picker.observer = observer
+        picker.prioritizesVideoDevices = true
+        picker.tintColor = .white
+        picker.activeTintColor = .systemBlue
+        picker.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+        picker.layer.cornerRadius = 20
+        picker.accessibilityLabel = "AirPlay"
+        return picker
     }
 }
 

@@ -5,6 +5,7 @@ on:
     branches:
       - feature/chromecast-hw-transcoding
       - fix/trakt-pkce-ios
+      - feat/native-airplay-ios
     # None of these can change the iOS framework, so they must not start a three-hour
     # macOS build. Android sources are not on the iOS compile path at all.
     # An allowlist, not a denylist. paths-ignore only skips a run when every changed file
@@ -23,6 +24,7 @@ on:
       - 'gradle/**'
       - 'gradlew'
       - 'iosApp/**'
+      - 'scripts/airplay/**'
       - '.github/workflows/build-ipa.yml'
   workflow_dispatch:
 
@@ -63,6 +65,14 @@ jobs:
         git fetch --no-recurse-submodules --depth 1 origin "$BUILD_SHA"
         git checkout --detach FETCH_HEAD
         test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+
+    - name: Check AirPlay source policy
+      if: github.ref == 'refs/heads/feat/native-airplay-ios'
+      run: |
+        set -euo pipefail
+        xcrun swiftc -frontend -parse iosApp/iosApp/Player/NativeAirPlaySession.swift iosApp/iosApp/Player/MPVPlayerBridge.swift
+        xcrun swiftc iosApp/iosApp/Player/AirPlaySource.swift scripts/airplay/AirPlaySourceChecks.swift -o "${RUNNER_TEMP}/airplay-checks"
+        "${RUNNER_TEMP}/airplay-checks"
 
     # MPVKit is referenced by iosApp.xcodeproj as a local Swift package at ../MPVKit.
     # Only this submodule is initialised: several other gitlinks in the index have no

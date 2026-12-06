@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player
 
+import platform.UIKit.UIView
 import platform.UIKit.UIViewController
 
 /**
@@ -112,6 +113,9 @@ object NuvioPlayerBridgeFactory {
 
     fun create(): NuvioPlayerBridge? = factoryRef?.createBridge()
 
+    fun createAirPlayRoutePicker(observer: NuvioAirPlayPickerObserver): UIView? =
+        factoryRef?.createAirPlayRoutePicker(observer)
+
     val isRegistered: Boolean get() = factoryRef != null
 }
 
@@ -121,4 +125,9 @@ object NuvioPlayerBridgeFactory {
  */
 interface NuvioPlayerBridgeCreator {
     fun createBridge(): NuvioPlayerBridge
+    fun createAirPlayRoutePicker(observer: NuvioAirPlayPickerObserver): UIView
+}
+
+fun interface NuvioAirPlayPickerObserver {
+    fun onPresentingChanged(presenting: Boolean)
 }

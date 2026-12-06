@@ -257,7 +257,7 @@ private fun PlayerScreenRuntime.RenderPlayerControls(displayedPositionMs: Long, 
         !playerControlsLocked &&
         !pausedOverlayVisible
     AnimatedVisibility(
-        visible = ((controlsVisible || showParentalGuide) && !playerControlsLocked) ||
+        visible = airPlayPickerPresenting || ((controlsVisible || showParentalGuide) && !playerControlsLocked) ||
             showQuietDeviceStatusOverlay,
         enter = fadeIn(),
         exit = fadeOut(),
@@ -274,7 +274,10 @@ private fun PlayerScreenRuntime.RenderPlayerControls(displayedPositionMs: Long, 
             metrics = metrics,
             resizeMode = resizeMode,
             isLocked = playerControlsLocked,
-            showPlaybackControls = controlsVisible,
+            showPlaybackControls = controlsVisible || airPlayPickerPresenting,
+            onAirPlayPickerPresentingChanged = { presenting ->
+                airPlayPickerPresenting = presenting
+            },
             showDeviceStatusOverlay = showQuietDeviceStatusOverlay,
             onLockToggle = {
                 if (playerControlsLocked) unlockPlayerControls() else lockPlayerControls()

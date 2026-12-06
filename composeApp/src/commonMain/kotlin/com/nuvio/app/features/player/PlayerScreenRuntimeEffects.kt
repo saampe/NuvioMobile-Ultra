@@ -399,6 +399,7 @@ private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
 
     LaunchedEffect(
         controlsVisible,
+        airPlayPickerPresenting,
         isScrubbingTimeline,
         playbackSnapshot.isPlaying,
         playbackSnapshot.isLoading,
@@ -407,6 +408,7 @@ private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
     ) {
         if (
             !controlsVisible ||
+            airPlayPickerPresenting ||
             isScrubbingTimeline ||
             !playbackSnapshot.isPlaying ||
             playbackSnapshot.isLoading ||
@@ -416,7 +418,7 @@ private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
             return@LaunchedEffect
         }
         delay(3500)
-        controlsVisible = false
+        if (!airPlayPickerPresenting) controlsVisible = false
     }
 
     LaunchedEffect(playerControlsLocked, lockedOverlayVisible) {

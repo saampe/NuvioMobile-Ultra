@@ -117,6 +117,7 @@ internal fun PlayerControlsShell(
     onRandomEpisodeClick: (() -> Unit)? = null,
     onOpenInExternalPlayer: (() -> Unit)? = null,
     onCastClick: (() -> Unit)? = null,
+    onAirPlayPickerPresentingChanged: (Boolean) -> Unit,
     onSubmitIntroClick: (() -> Unit)? = null,
     parentalWarnings: List<ParentalWarning> = emptyList(),
     showParentalGuide: Boolean = false,
@@ -196,6 +197,7 @@ internal fun PlayerControlsShell(
                     onRandomEpisodeClick = onRandomEpisodeClick,
                     onOpenInExternalPlayer = onOpenInExternalPlayer,
                     onCastClick = onCastClick,
+                    onAirPlayPickerPresentingChanged = onAirPlayPickerPresentingChanged,
                     onBack = onBack,
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -496,6 +498,7 @@ private fun PlayerHeader(
     onRandomEpisodeClick: (() -> Unit)?,
     onOpenInExternalPlayer: (() -> Unit)?,
     onCastClick: (() -> Unit)?,
+    onAirPlayPickerPresentingChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -595,6 +598,10 @@ private fun PlayerHeader(
                             onClick = onSubmitIntroClick,
                         )
                     }
+                    PlatformAirPlayRoutePicker(
+                        modifier = Modifier.size(metrics.headerIconSize + 16.dp),
+                        onPresentingChanged = onAirPlayPickerPresentingChanged,
+                    )
                     if (onCastClick != null) {
                         PlayerHeaderIconButton(
                             icon = Icons.Rounded.Cast,
@@ -1188,3 +1195,9 @@ private fun PlayerActionPillButton(
         )
     }
 }
+
+@Composable
+internal expect fun PlatformAirPlayRoutePicker(
+    modifier: Modifier,
+    onPresentingChanged: (Boolean) -> Unit,
+)
