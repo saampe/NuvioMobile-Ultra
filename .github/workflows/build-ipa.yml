@@ -72,8 +72,26 @@ jobs:
       run: |
         set -euo pipefail
         xcrun swiftc -frontend -parse iosApp/iosApp/Player/NativeAirPlaySession.swift iosApp/iosApp/Player/MPVPlayerBridge.swift iosApp/iosApp/Player/NowPlayingController.swift
-        xcrun swiftc iosApp/iosApp/Player/AirPlaySource.swift scripts/airplay/AirPlaySourceChecks.swift -o "${RUNNER_TEMP}/airplay-checks"
+        xcrun swiftc iosApp/iosApp/Player/AirPlaySource.swift iosApp/iosApp/Player/AirPlayLocalReturn.swift scripts/airplay/AirPlaySourceChecks.swift -o "${RUNNER_TEMP}/airplay-checks"
         "${RUNNER_TEMP}/airplay-checks"
+        if [[ "$GITHUB_REF" == "refs/heads/feat/airplay-refinement" ]]; then
+          base64 -D -i scripts/airplay/fixtures/video.mp4.b64 -o "${RUNNER_TEMP}/airplay-video.mp4"
+          base64 -D -i scripts/airplay/fixtures/audio.m4a.b64 -o "${RUNNER_TEMP}/airplay-audio.m4a"
+          assets="${RUNNER_TEMP}/airplay-hls"
+          mkdir -p "$assets"
+          cp scripts/airplay/fixtures/index.m3u8 "$assets/"
+          for part in part0.ts part1.ts; do
+            base64 -D -i "scripts/airplay/fixtures/$part.b64" -o "$assets/$part"
+          done
+          port_file="${RUNNER_TEMP}/airplay-media-port"
+          python3 scripts/airplay/serve_test_media.py "$assets" "$port_file" &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for i in {1..20}; do [[ -s "$port_file" ]] && break; sleep 0.1; done
+          port="$(cat "$port_file")"
+          xcrun swiftc iosApp/iosApp/Player/AirPlayVideoEvidence.swift scripts/airplay/AirPlayMediaChecks.swift -o "${RUNNER_TEMP}/airplay-media-checks"
+          "${RUNNER_TEMP}/airplay-media-checks" "${RUNNER_TEMP}/airplay-video.mp4" "${RUNNER_TEMP}/airplay-audio.m4a" "http://127.0.0.1:$port/index.m3u8"
+        fi
 
     # MPVKit is referenced by iosApp.xcodeproj as a local Swift package at ../MPVKit.
     # Only this submodule is initialised: several other gitlinks in the index have no

@@ -27,17 +27,22 @@ final class MPVPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
         return vc
     }
 
-    func setAirPlayAlternativeUrls(sourceUrl: String, urls: [String]) {
-        ensurePlayerViewController().setAirPlayAlternativeUrls(sourceUrl: sourceUrl, urls: urls)
+    func setAirPlayAlternativeUrls(sourceUrl: String, contentKey: String, urls: [String]) {
+        ensurePlayerViewController().setAirPlayAlternativeUrls(sourceUrl: sourceUrl, contentKey: contentKey, urls: urls)
     }
 
     func loadFile(url: String) { ensurePlayerViewController().loadFile(url) }
-    func loadFileWithAudio(videoUrl: String, audioUrl: String?, headersJson: String?, subtitlesJson: String?) {
+    func loadFileWithAudio(
+        videoUrl: String, audioUrl: String?, headersJson: String?, subtitlesJson: String?,
+        airPlayContentKey: String, airPlayResumePositionMs: Int64, airPlayResumeFraction: Float, airPlayIsLive: Bool
+    ) {
         ensurePlayerViewController().loadFile(
             videoUrl,
             audioUrl: audioUrl,
             requestHeaders: parseRequestHeaders(headersJson),
-            subtitles: parseSubtitles(subtitlesJson)
+            subtitles: parseSubtitles(subtitlesJson),
+            airPlayContentKey: airPlayContentKey, airPlayResumePositionMs: airPlayResumePositionMs,
+            airPlayResumeFraction: airPlayResumeFraction, airPlayIsLive: airPlayIsLive
         )
     }
 
@@ -264,6 +269,10 @@ private struct PendingLoadRequest {
     let audioUrl: String?
     let requestHeaders: [String: String]
     let subtitles: [PluginSubtitle]
+    let airPlayContentKey: String
+    let airPlayResumePositionMs: Int64
+    let airPlayResumeFraction: Float
+    let airPlayIsLive: Bool
     let queuedAtUptime: TimeInterval
 }
 
@@ -333,6 +342,7 @@ final class MPVPlayerViewController: UIViewController {
         return controller
     }
     private lazy var eventQueue = DispatchQueue(label: "mpv-events", qos: .userInitiated)
+    private var eventPlaylistEntryId: Int64? // accessed only on eventQueue
     private var recentPlaybackLogs: [String] = []
     private var activeRequestHeaders: [String: String] = [:]
     private var hasLoadedCurrentFile: Bool = false
@@ -348,12 +358,15 @@ final class MPVPlayerViewController: UIViewController {
     private var triedAirPlayURLs = Set<URL>()
     private var airPlayAlternatives = [URL]()
     private var alternativesSource: String?
+    private var alternativesContentKey: String?
+    private var initialAirPlayResumePending = false
     private var activeLoadURL: String?
     private var activeLoadRequest: PendingLoadRequest?
     private var mpvLoadGeneration = UUID()
     private var activeAttemptIsAlternate = false
     private var mpvParkedTracks: (audio: String, subtitle: String)?
-    private var pendingRestore: (positionMs: Int64?, play: Bool)?
+    private var pendingRestore: AirPlayLocalReturn?
+    private var mpvIsParkedForAirPlay = false
     private var nativeOriginalDuration: Double?
     private var airPlaySource: URL?
     private var nativeAirPlay: NativeAirPlaySession?
@@ -832,6 +845,12 @@ final class MPVPlayerViewController: UIViewController {
     }
 #endif
 
+    @objc private func recheckAirPlayOnBecomingActive() {
+        guard suppressedMPVPlayIntent != nil, nativeAirPlay == nil, !nativeEnded else { return }
+        if NativeAirPlaySession.hasAirPlayAudioRoute { tryAirPlayForCurrentRoute() }
+        else { resumeMPVWhenLocal() }
+    }
+
     private func setupNotifications() {
         NotificationCenter.default.addObserver(self, selector: #selector(enterBackground),
                                                name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -839,6 +858,8 @@ final class MPVPlayerViewController: UIViewController {
                                                name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(airPlayRouteDidChange(_:)),
                                                name: AVAudioSession.routeChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(recheckAirPlayOnBecomingActive),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
     @objc private func enterBackground() {
@@ -847,6 +868,7 @@ final class MPVPlayerViewController: UIViewController {
         if nativeAirPlay != nil {
             if nativeOwnsPlayback { returnNativePlaybackToMPV() }
             else { clearNativeAirPlay() }
+            airPlayAttempted = false
         }
         guard mpv != nil else { return }
 #if targetEnvironment(simulator)
@@ -860,7 +882,8 @@ final class MPVPlayerViewController: UIViewController {
     @objc private func enterForeground() {
         if airPlayOwnsTransport { return }
         if suppressedMPVPlayIntent != nil {
-            if !NativeAirPlaySession.hasAirPlayAudioRoute { resumeMPVWhenLocal() }
+            if NativeAirPlaySession.hasAirPlayAudioRoute { tryAirPlayForCurrentRoute() }
+            else { resumeMPVWhenLocal() }
             return
         }
         if let intent = suspendedNativePlayIntent {
@@ -878,12 +901,18 @@ final class MPVPlayerViewController: UIViewController {
 
     // MARK: - Playback API
 
-    func loadFile(_ urlString: String, audioUrl: String? = nil, requestHeaders: [String: String] = [:], subtitles: [PluginSubtitle] = []) {
+    func loadFile(
+        _ urlString: String, audioUrl: String? = nil, requestHeaders: [String: String] = [:],
+        subtitles: [PluginSubtitle] = [], airPlayContentKey: String = "", airPlayResumePositionMs: Int64 = 0,
+        airPlayResumeFraction: Float = 0, airPlayIsLive: Bool = false
+    ) {
         let request = PendingLoadRequest(
             urlString: urlString,
             audioUrl: audioUrl,
             requestHeaders: requestHeaders,
             subtitles: subtitles,
+            airPlayContentKey: airPlayContentKey, airPlayResumePositionMs: airPlayResumePositionMs,
+            airPlayResumeFraction: airPlayResumeFraction, airPlayIsLive: airPlayIsLive,
             queuedAtUptime: ProcessInfo.processInfo.systemUptime
         )
 
@@ -898,7 +927,9 @@ final class MPVPlayerViewController: UIViewController {
 
     private func queueLoad(_ request: PendingLoadRequest) {
         clearNativeAirPlay()
-        if alternativesSource != request.urlString { airPlayAlternatives.removeAll() }
+        if alternativesSource != request.urlString || alternativesContentKey != request.airPlayContentKey {
+            airPlayAlternatives.removeAll()
+        }
         airPlaySource = nil
         airPlayAttempted = false
         suppressedMPVPlayIntent = nil
@@ -906,6 +937,7 @@ final class MPVPlayerViewController: UIViewController {
         airPlayStatusTimeout?.cancel()
         airPlayStatusLabel?.removeFromSuperview()
         mpvParkedTracks = nil
+        mpvIsParkedForAirPlay = false
         airPlayAttemptQueue.removeAll()
         triedAirPlayURLs.removeAll()
         pendingLoadRequest = request
@@ -937,6 +969,7 @@ final class MPVPlayerViewController: UIViewController {
 #endif
         clearPlaybackError()
         mpvLoadGeneration = UUID()
+        mpvIsParkedForAirPlay = false
         let generation = mpvLoadGeneration
         let sanitizedHeaders = sanitizeRequestHeaders(request.requestHeaders)
         activeRequestHeaders = sanitizedHeaders
@@ -954,6 +987,9 @@ final class MPVPlayerViewController: UIViewController {
             activeLoadURL = request.urlString
             activeLoadRequest = request
             nativeOriginalDuration = nil
+            initialAirPlayResumePending = pendingRestore == nil
+                && NativeAirPlaySession.hasAirPlayAudioRoute && !request.airPlayIsLive
+                && (request.airPlayResumePositionMs > 0 || request.airPlayResumeFraction > 0)
             airPlaySource = AirPlaySource.directURL(
                 request.urlString, audioURL: request.audioUrl, headers: request.requestHeaders
             )
@@ -1007,6 +1043,10 @@ final class MPVPlayerViewController: UIViewController {
             refreshPlaybackState()
             return
         }
+        if pendingRestore?.isOpening == true {
+            pendingRestore?.updatePlay(true)
+            return
+        }
         if nativeEnded {
             nativeEnded = false
             airPlayAttempted = false
@@ -1048,6 +1088,10 @@ final class MPVPlayerViewController: UIViewController {
             refreshPlaybackState()
             return
         }
+        if pendingRestore?.isOpening == true {
+            pendingRestore?.updatePlay(false)
+            return
+        }
         if suppressedMPVPlayIntent != nil { suppressedMPVPlayIntent = false }
         pauseMPV()
     }
@@ -1071,8 +1115,8 @@ final class MPVPlayerViewController: UIViewController {
             seekNative(to: Double(ms) / 1000)
             return
         }
-        if nativeEnded, mpvParkedTracks != nil {
-            pendingRestore = (max(0, ms), false)
+        if pendingRestore?.isOpening == true || (nativeEnded && mpvIsParkedForAirPlay) {
+            pendingRestore?.updatePosition(ms)
             return
         }
         if nativeEnded { nativeEnded = false }
@@ -1082,6 +1126,11 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func seekByMs(_ ms: Int64, exact: Bool = false) {
+        if pendingRestore?.isOpening == true {
+            let (position, overflow) = (pendingRestore?.positionMs ?? 0).addingReportingOverflow(ms)
+            if !overflow { pendingRestore?.updatePosition(position) }
+            return
+        }
         if nativeOwnsPlayback {
             guard let seconds = nativeAirPlay?.player.currentTime().seconds, seconds.isFinite else { return }
             seekNative(to: seconds + Double(ms) / 1000)
@@ -1373,7 +1422,7 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     fileprivate func destroyOrDetachAirPlay() {
-        guard nativeExternalActive, let player = nativeAirPlay?.player, player.isExternalPlaybackActive else {
+        guard nativeExternalActive, activeLoadRequest?.airPlayIsLive != true, let player = nativeAirPlay?.player, player.isExternalPlaybackActive else {
             destroyPlayer()
             return
         }
@@ -1486,10 +1535,11 @@ final class MPVPlayerViewController: UIViewController {
         }
     }
 
-    fileprivate func setAirPlayAlternativeUrls(sourceUrl: String, urls: [String]) {
+    fileprivate func setAirPlayAlternativeUrls(sourceUrl: String, contentKey: String, urls: [String]) {
         alternativesSource = sourceUrl
+        alternativesContentKey = contentKey
         airPlayAlternatives = AirPlaySource.orderedAlternatives(urls, excluding: sourceUrl)
-        if sourceUrl == activeLoadURL, airPlayAttempted, !nativeExternalActive, !nativeEnded,
+        if sourceUrl == activeLoadURL, contentKey == activeLoadRequest?.airPlayContentKey, airPlayAttempted, !nativeExternalActive, !nativeEnded,
            isViewLoaded, view.window != nil, NativeAirPlaySession.hasAirPlayAudioRoute {
             airPlayAttemptQueue = airPlayAlternatives.filter { !triedAirPlayURLs.contains($0) }
             if nativeAirPlay == nil { _ = startNextAirPlayCandidate() }
@@ -1509,14 +1559,16 @@ final class MPVPlayerViewController: UIViewController {
               UIApplication.shared.applicationState != .background,
               NativeAirPlaySession.hasAirPlayAudioRoute,
               !airPlayAttempted, nativeAirPlay == nil, !nativeEnded,
-              mpvParkedTracks != nil || hasLoadedCurrentFile || !currentErrorMessage.isEmpty,
-              mpvParkedTracks != nil || !getFlag("eof-reached") || !currentErrorMessage.isEmpty else { return }
+              mpvIsParkedForAirPlay || hasLoadedCurrentFile || !currentErrorMessage.isEmpty,
+              mpvIsParkedForAirPlay || !getFlag("eof-reached") || !currentErrorMessage.isEmpty else { return }
         silenceLocalForAirPlay()
         airPlayAttempted = true
         triedAirPlayURLs.removeAll()
-        let alternatives = alternativesSource == activeLoadURL ? airPlayAlternatives : []
+        let alternatives = activeLoadRequest?.airPlayIsLive == false
+            && alternativesSource == activeLoadURL && alternativesContentKey == activeLoadRequest?.airPlayContentKey
+            ? airPlayAlternatives : []
         airPlayAttemptQueue = (airPlaySource.map { [$0] } ?? []) + alternatives
-        if mpvParkedTracks == nil { nativeOriginalDuration = getDouble("duration") }
+        if !mpvIsParkedForAirPlay { nativeOriginalDuration = getDouble("duration") }
         if !startNextAirPlayCandidate() { showAirPlayUnavailable() }
     }
 
@@ -1539,13 +1591,19 @@ final class MPVPlayerViewController: UIViewController {
             guard let self, let session, self.nativeAirPlay === session,
                   Self.currentAirPlayOwner === self, let mpv = self.mpv,
                   !self.embeddedPreviewMode,
-                  self.mpvParkedTracks != nil || !self.getFlag("eof-reached") || !self.currentErrorMessage.isEmpty,
+                  self.mpvIsParkedForAirPlay || !self.getFlag("eof-reached") || !self.currentErrorMessage.isEmpty,
                   UIApplication.shared.applicationState != .background else { return nil }
 
-            let wasParked = self.mpvParkedTracks != nil
+            let wasParked = self.mpvIsParkedForAirPlay
             if !wasParked { self.refreshPlaybackState() }
-            let position = wasParked ? Double(self.pendingRestore?.positionMs ?? 0) / 1000 : self.getDouble("time-pos")
+            let localPosition = wasParked ? Double(self.pendingRestore?.positionMs ?? 0) / 1000 : self.getDouble("time-pos")
             let duration = wasParked ? (self.nativeOriginalDuration ?? .nan) : self.getDouble("duration")
+            let isLive = self.activeLoadRequest?.airPlayIsLive == true
+            let resumeHint = self.initialAirPlayResumePending ? self.activeLoadRequest : nil
+            let position = AirPlaySource.handoffPosition(
+                localPosition: localPosition, resumeMs: resumeHint?.airPlayResumePositionMs ?? 0,
+                resumeFraction: resumeHint?.airPlayResumeFraction ?? 0, duration: duration, candidateDuration: targetDuration
+            )
             if alternate, !AirPlaySource.canUseAlternate(position: position, originalDuration: duration, alternateDuration: targetDuration) {
                 return nil
             }
@@ -1561,7 +1619,7 @@ final class MPVPlayerViewController: UIViewController {
             if #available(iOS 16.0, *) { session.player.defaultRate = self.nativeRate }
             self.isPlayerLoading = true
             self.isPlayerPlaying = false
-            return (duration.isFinite && duration > 0 && position.isFinite ? max(0, position) : nil, shouldPlay)
+            return (!isLive && position.isFinite ? max(0, position) : nil, shouldPlay)
         }
         return true
     }
@@ -1581,6 +1639,7 @@ final class MPVPlayerViewController: UIViewController {
         switch event {
         case .activated:
             nativeExternalActive = true
+            initialAirPlayResumePending = false
             pendingRestore = nil
             airPlayAttemptQueue.removeAll()
             nativeAirPlay?.applyPreferredLanguages(
@@ -1596,7 +1655,8 @@ final class MPVPlayerViewController: UIViewController {
             clearNativeAirPlay()
             airPlayStatusLabel?.removeFromSuperview()
             nativeEnded = true
-            pendingRestore = (0, false)
+            pendingRestore = AirPlayLocalReturn(positionMs: 0, play: false)
+            suppressedMPVPlayIntent = nil
             isPlayerPlaying = false
             isPlayerLoading = false
             isPlayerEnded = true
@@ -1623,8 +1683,11 @@ final class MPVPlayerViewController: UIViewController {
 
     /// After AVPlayer confirms video on a receiver, stop the local demuxer and decoders.
     private func parkMPV() {
-        guard mpv != nil, mpvParkedTracks == nil else { return }
-        mpvParkedTracks = (getString("aid") ?? "auto", getString("sid") ?? "auto")
+        guard mpv != nil, !mpvIsParkedForAirPlay else { return }
+        if mpvParkedTracks == nil {
+            mpvParkedTracks = (getString("aid") ?? "auto", getString("sid") ?? "auto")
+        }
+        mpvIsParkedForAirPlay = true
         mpvLoadGeneration = UUID()
 #if targetEnvironment(simulator)
         stopRenderPump()
@@ -1639,9 +1702,9 @@ final class MPVPlayerViewController: UIViewController {
         let position = nativeAirPlay?.player.currentTime().seconds ?? .nan
         if mpvParkedTracks != nil {
             let timelinesMatch = !activeAttemptIsAlternate || AirPlaySource.sameTimeline(nativeOriginalDuration ?? .nan, duration)
-            let restorePosition = (duration.isFinite && duration > 0 && timelinesMatch)
+            let restorePosition = (activeLoadRequest?.airPlayIsLive != true && duration.isFinite && duration > 0 && timelinesMatch)
                 ? AirPlaySource.milliseconds(position) : nil
-            pendingRestore = (restorePosition, wantsPlay ?? false)
+            pendingRestore = AirPlayLocalReturn(positionMs: restorePosition, play: wantsPlay ?? false)
         }
         // Stop the second engine before changing MPV's pause flag.
         clearNativeAirPlay()
@@ -1656,14 +1719,16 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     private func resumeMPVWhenLocal() {
-        guard !NativeAirPlaySession.hasAirPlayAudioRoute,
-              UIApplication.shared.applicationState != .background else { return }
+        guard AirPlayLocalReturn.canReturn(
+            airPlayAudioSelected: NativeAirPlaySession.hasAirPlayAudioRoute,
+            isBackground: UIApplication.shared.applicationState == .background
+        ) else { return }
         airPlayStatusLabel?.removeFromSuperview()
         guard let intent = suppressedMPVPlayIntent else { return }
         suppressedMPVPlayIntent = nil
-        if let restore = pendingRestore, let request = activeLoadRequest, mpvParkedTracks != nil {
+        if pendingRestore != nil, let request = activeLoadRequest, mpvParkedTracks != nil {
             nativeEnded = false
-            pendingRestore = (restore.positionMs, intent)
+            pendingRestore?.beginOpening(withLatestIntent: intent)
             setFlag("pause", true)
             startLoad(request)
         } else if intent {
@@ -1675,7 +1740,7 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     private func finishMPVRestoreIfNeeded() {
-        guard let restore = pendingRestore, let trackOptions = mpvParkedTracks,
+        guard let restore = pendingRestore, restore.isOpening, let trackOptions = mpvParkedTracks,
               pendingLoadRequest == nil else { return }
         pendingRestore = nil
         airPlayStatusTimeout?.cancel()
@@ -2067,9 +2132,15 @@ final class MPVPlayerViewController: UIViewController {
                 switch eventPtr.pointee.event_id {
                 case MPV_EVENT_PROPERTY_CHANGE:
                     needsStateRefresh = true
+                case MPV_EVENT_START_FILE:
+                    if let data = eventPtr.pointee.data {
+                        self.eventPlaylistEntryId = data.assumingMemoryBound(to: mpv_event_start_file.self).pointee.playlist_entry_id
+                    }
                 case MPV_EVENT_FILE_LOADED:
+                    let entryId = self.eventPlaylistEntryId
                     DispatchQueue.main.async {
-                        guard self.mpv != nil, !self.isDetachedFromPlayerUI else { return }
+                        guard self.mpv != nil, !self.isDetachedFromPlayerUI,
+                              self.isCurrentPlaylistEvent(entryId) else { return }
                         self.clearPlaybackError()
                         self.hasLoadedCurrentFile = true
                         self.isPlayerLoading = false
@@ -2101,10 +2172,11 @@ final class MPVPlayerViewController: UIViewController {
                         let endFile = UnsafePointer<mpv_event_end_file>(OpaquePointer(data)).pointee
                         if endFile.reason == MPV_END_FILE_REASON_ERROR {
                             let errorText = String(cString: mpv_error_string(endFile.error))
-                            self.setPlaybackError("[mpv] \(errorText)")
-                            print("[MPV] End file error: \(errorText)")
+                            let entryId = endFile.playlist_entry_id
                             DispatchQueue.main.async {
-                                guard self.mpv != nil, !self.isDetachedFromPlayerUI else { return }
+                                guard self.mpv != nil, !self.isDetachedFromPlayerUI,
+                                      self.isCurrentPlaylistEvent(entryId) else { return }
+                                self.setPlaybackError("[mpv] \(errorText)")
                                 self.tryAirPlayForCurrentRoute()
                             }
                         }
@@ -2134,6 +2206,12 @@ final class MPVPlayerViewController: UIViewController {
             }
             if needsStateRefresh { DispatchQueue.main.async { self.updateState() } }
         }
+    }
+
+    private func isCurrentPlaylistEvent(_ entryId: Int64?) -> Bool {
+        guard let entryId, let value = getString("playlist-pos"), let index = Int(value), index >= 0,
+              let valueID = getString("playlist/\(index)/id"), let selectedID = Int64(valueID) else { return true }
+        return selectedID == entryId
     }
 
     // MARK: - MPV Helpers

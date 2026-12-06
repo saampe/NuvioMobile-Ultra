@@ -36,6 +36,14 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal fun mayPublishStreamRequest(
+    producerGeneration: Any,
+    activeGeneration: Any,
+    activeRequestToken: String?,
+    expectedTokens: Set<String>,
+): Boolean = producerGeneration === activeGeneration &&
+    activeRequestToken?.let { it in expectedTokens } == true
+
 object StreamsRepository {
     private val log = Logger.withTag("StreamsRepo")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -45,6 +53,7 @@ object StreamsRepository {
     private var activeJob: Job? = null
     private var activeRequestKey: String? = null
     private var activeContentRequestKey: String? = null
+    private val requestGeneration = MutableStateFlow(Any())
 
     fun requestToken(
         type: String,
@@ -182,8 +191,30 @@ object StreamsRepository {
 
         activeRequestKey = requestKey
         activeContentRequestKey = contentRequestKey
+        val generation = Any()
+        requestGeneration.value = generation
         activeJob?.cancel()
         _uiState.value = StreamsUiState(requestToken = requestToken)
+
+        // The manual picker can reuse the same in-flight prefetch without starting a new generation.
+        val expectedTokens = setOf(
+            StreamsRepository.requestToken(type, videoId, season, episode, manualSelection = true),
+            StreamsRepository.requestToken(type, videoId, season, episode, manualSelection = false),
+        )
+
+        fun updateCurrentRequest(transform: (StreamsUiState) -> StreamsUiState) {
+            _uiState.update { current ->
+                if (mayPublishStreamRequest(generation, requestGeneration.value, current.requestToken, expectedTokens)) {
+                    transform(current)
+                } else {
+                    current
+                }
+            }
+        }
+
+        fun replaceCurrentRequest(state: StreamsUiState) {
+            updateCurrentRequest { current -> state.copy(requestToken = current.requestToken) }
+        }
 
         PlayerSettingsRepository.ensureLoaded()
         val playerSettings = PlayerSettingsRepository.uiState.value
@@ -263,7 +294,7 @@ object StreamsRepository {
                                 providerName = providerName,
                                 sources = sources,
                             )
-                            _uiState.value = StreamsUiState(
+                            replaceCurrentRequest(StreamsUiState(
                                 requestToken = requestToken,
                                 groups = listOf(
                                     AddonStreamGroup(
@@ -277,11 +308,11 @@ object StreamsRepository {
                                 activeAddonIds = setOf(providerAddonId),
                                 isAnyLoading = false,
                                 emptyStateReason = if (streams.isEmpty()) StreamsEmptyStateReason.NoStreamsFound else null,
-                            )
+                            ))
                         },
                         onFailure = { error ->
                             log.w(error) { "CloudStream link resolution failed provider=${cloudStreamRoute.providerId}" }
-                            _uiState.value = StreamsUiState(
+                            replaceCurrentRequest(StreamsUiState(
                                 requestToken = requestToken,
                                 groups = listOf(
                                     AddonStreamGroup(
@@ -295,7 +326,7 @@ object StreamsRepository {
                                 activeAddonIds = setOf(providerAddonId),
                                 isAnyLoading = false,
                                 emptyStateReason = StreamsEmptyStateReason.StreamFetchFailed,
-                            )
+                            ))
                         },
                     )
             }
@@ -422,7 +453,7 @@ object StreamsRepository {
             }
 
             fun publishAddonGroup(group: AddonStreamGroup) {
-                _uiState.update { current ->
+                updateCurrentRequest { current ->
                     val updated = StreamAutoPlaySelector.orderAddonStreams(
                         groups = current.groups.map { currentGroup ->
                             if (currentGroup.addonId == group.addonId) group else currentGroup
@@ -486,7 +517,7 @@ object StreamsRepository {
                             )
                             if (earlyMatch != null) {
                                 autoSelectTriggered = true
-                                _uiState.update { it.copy(autoPlayStream = earlyMatch) }
+                                updateCurrentRequest { it.copy(autoPlayStream = earlyMatch) }
                             }
                         }
                     }
@@ -495,7 +526,7 @@ object StreamsRepository {
             }
 
             fun stopPendingGroups(errorMessage: String? = null) {
-                _uiState.update { current ->
+                updateCurrentRequest { current ->
                     val updatedGroups = current.groups.map { group ->
                         if (group.isLoading) {
                             group.copy(
@@ -546,10 +577,10 @@ object StreamsRepository {
                                         debridEnabled = debridSettings.canResolvePlayableLinks,
                                         activeResolverProviderId = debridSettings.activeResolverProviderId,
                                     )
-                                    _uiState.update { it.copy(autoPlayStream = selected) }
+                                    updateCurrentRequest { it.copy(autoPlayStream = selected) }
                                 }
                                 if (_uiState.value.autoPlayStream == null) {
-                                    _uiState.update {
+                                    updateCurrentRequest {
                                         it.copy(
                                             isDirectAutoPlayFlow = false,
                                             showDirectAutoPlayOverlay = false,
@@ -585,7 +616,7 @@ object StreamsRepository {
                                 )
                                 if (evaluation.stream != null || !evaluation.hasPendingDebridCandidate) {
                                     autoSelectTriggered = true
-                                    _uiState.update {
+                                    updateCurrentRequest {
                                         it.copy(
                                             autoPlayStream = evaluation.stream,
                                             autoPlayCandidates = evaluation.readyStreams,
@@ -593,7 +624,7 @@ object StreamsRepository {
                                     }
                                 }
                                 if (evaluation.stream == null && !evaluation.hasPendingDebridCandidate) {
-                                    _uiState.update {
+                                    updateCurrentRequest {
                                         it.copy(
                                             isDirectAutoPlayFlow = false,
                                             showDirectAutoPlayOverlay = false,
@@ -741,7 +772,7 @@ object StreamsRepository {
                             pluginFirstErrorByAddonId[completion.addonId] = completion.error
                         }
 
-                        _uiState.update { current ->
+                        updateCurrentRequest { current ->
                             val updated = StreamAutoPlaySelector.orderAddonStreams(
                                 groups = current.groups.map { group ->
                                     if (group.addonId != completion.addonId) {
@@ -807,7 +838,7 @@ object StreamsRepository {
                         )
                         if (earlyMatch != null) {
                             autoSelectTriggered = true
-                            _uiState.update { it.copy(autoPlayStream = earlyMatch) }
+                            updateCurrentRequest { it.copy(autoPlayStream = earlyMatch) }
                             break
                         }
                     }
@@ -824,7 +855,7 @@ object StreamsRepository {
                     playerSettings = playerSettings,
                     installedAddonNames = installedAddonNames,
                 ) { original, prepared ->
-                    _uiState.update { current ->
+                    updateCurrentRequest { current ->
                         current.copy(
                             groups = DirectDebridStreamPreparer.replacePreparedStream(
                                 groups = current.groups,
@@ -855,7 +886,7 @@ object StreamsRepository {
                             )
                             if (earlyMatch != null) {
                                 autoSelectTriggered = true
-                                _uiState.update { it.copy(autoPlayStream = earlyMatch) }
+                                updateCurrentRequest { it.copy(autoPlayStream = earlyMatch) }
                             }
                         }
                     }
@@ -883,7 +914,7 @@ object StreamsRepository {
                             )
                             if (selected != null) {
                                 autoSelectTriggered = true
-                                _uiState.update { it.copy(autoPlayStream = selected) }
+                                updateCurrentRequest { it.copy(autoPlayStream = selected) }
                             }
                         } else if (persistedBingeGroup != null) {
                             // Before timeout: try binge-group-only early match
@@ -903,7 +934,7 @@ object StreamsRepository {
                             )
                             if (earlyMatch != null) {
                                 autoSelectTriggered = true
-                                _uiState.update { it.copy(autoPlayStream = earlyMatch) }
+                                updateCurrentRequest { it.copy(autoPlayStream = earlyMatch) }
                             }
                         }
                     }
@@ -928,7 +959,7 @@ object StreamsRepository {
                     debridEnabled = debridSettings.canResolvePlayableLinks,
                     activeResolverProviderId = debridSettings.activeResolverProviderId,
                 )
-                _uiState.update {
+                updateCurrentRequest {
                     it.copy(
                         autoPlayStream = evaluation.stream,
                         autoPlayCandidates = evaluation.readyStreams,
@@ -936,7 +967,7 @@ object StreamsRepository {
                 }
             }
             if (isDirectAutoPlayFlow && _uiState.value.autoPlayStream == null) {
-                _uiState.update {
+                updateCurrentRequest {
                     it.copy(
                         isDirectAutoPlayFlow = false,
                         showDirectAutoPlayOverlay = false,
@@ -986,6 +1017,7 @@ object StreamsRepository {
     }
 
     fun cancelLoading() {
+        requestGeneration.value = Any()
         activeJob?.cancel()
         activeJob = null
         _uiState.update { current ->
@@ -1016,6 +1048,7 @@ object StreamsRepository {
     }
 
     fun clear() {
+        requestGeneration.value = Any()
         activeJob?.cancel()
         activeJob = null
         activeRequestKey = null

@@ -39,9 +39,24 @@ enum AirPlaySource {
     }
 
     static func canUseAlternate(position: Double, originalDuration: Double, alternateDuration: Double) -> Bool {
-        guard position.isFinite, originalDuration.isFinite, originalDuration > 0,
+        guard position.isFinite, position >= 0,
               alternateDuration.isFinite, alternateDuration > 0 else { return false }
-        return position <= 1 || sameTimeline(originalDuration, alternateDuration)
+        // A primary that failed before it ever opened has no duration. A matching
+        // saved position greater than one second always requires a credible timeline.
+        return (position <= 1 && originalDuration != .infinity)
+            || sameTimeline(originalDuration, alternateDuration)
+    }
+
+    static func handoffPosition(localPosition: Double, resumeMs: Int64, resumeFraction: Float,
+                                duration: Double, candidateDuration: Double) -> Double {
+        guard localPosition.isFinite, localPosition >= 0 else { return .nan }
+        if localPosition > 1 { return localPosition }
+        if resumeMs > 0 { return Double(resumeMs) / 1000 }
+        if resumeFraction.isFinite && resumeFraction > 0 {
+            let span = duration.isFinite && duration > 0 ? duration : candidateDuration
+            return span.isFinite && span > 0 ? span * Double(min(resumeFraction, 1)) : .nan
+        }
+        return localPosition
     }
 
     static func languageKey(_ tag: String) -> String {

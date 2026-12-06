@@ -55,6 +55,9 @@ actual fun PlatformPlayerSurface(
     initialPositionRequestKey: String?,
     resizeMode: PlayerResizeMode,
     useNativeController: Boolean,
+    airPlayContentKey: String,
+    airPlayProgressFraction: Float?,
+    airPlayIsLive: Boolean,
     onInitialPositionHandled: (key: String, handled: Boolean) -> Unit,
     onControllerReady: (PlayerEngineController) -> Unit,
     onSnapshot: (PlayerPlaybackSnapshot) -> Unit,
@@ -98,8 +101,8 @@ actual fun PlatformPlayerSurface(
                 bridge.seekBy(offsetMs)
             }
 
-            override fun setAirPlayAlternativeUrls(sourceUrl: String, urls: List<String>) {
-                bridge.setAirPlayAlternativeUrls(sourceUrl = sourceUrl, urls = urls)
+            override fun setAirPlayAlternativeUrls(sourceUrl: String, contentKey: String, urls: List<String>) {
+                bridge.setAirPlayAlternativeUrls(sourceUrl = sourceUrl, contentKey = contentKey, urls = urls)
             }
 
             override fun retry() {
@@ -290,7 +293,7 @@ actual fun PlatformPlayerSurface(
     }
 
     // Load file and set initial state
-    LaunchedEffect(bridge, sourceUrl, sourceAudioUrl, sourceHeaders, externalSubtitles) {
+    LaunchedEffect(bridge, sourceUrl, sourceAudioUrl, sourceHeaders, externalSubtitles, airPlayContentKey, airPlayIsLive) {
         bridge.applyIosVideoOutputSettings(latestPlayerSettings.value)
         // Applied before the load: mpv only reads its cache options when it opens a stream.
         bridge.configureStreamCache(
@@ -302,6 +305,10 @@ actual fun PlatformPlayerSurface(
             audioUrl = sourceAudioUrl,
             headersJson = encodePlaybackHeadersForBridge(sourceHeaders),
             subtitlesJson = encodeExternalSubtitlesForBridge(externalSubtitles),
+            airPlayContentKey = airPlayContentKey,
+            airPlayResumePositionMs = initialPositionMs ?: 0L,
+            airPlayResumeFraction = airPlayProgressFraction ?: 0f,
+            airPlayIsLive = airPlayIsLive,
         )
         if (playWhenReady) {
             bridge.play()

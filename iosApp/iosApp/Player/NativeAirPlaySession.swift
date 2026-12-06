@@ -236,9 +236,7 @@ final class NativeAirPlaySession {
             guard phase == .loading, let takeSnapshot = handoff else { return }
             // An audio-only HLS feed must never be treated as successful video AirPlay.
             // Adaptive-video metadata may arrive after readyToPlay; observe it until deadline.
-            let size = item.presentationSize
-            hasVideo = (size.width > 0 && size.height > 0)
-                || item.tracks.contains { $0.isEnabled && $0.assetTrack?.mediaType == .video }
+            hasVideo = AirPlayVideoEvidence.hasVideo(item)
             guard hasVideo else { return }
             // The chosen video route may appear in AVPlayer only after it sends media.
             let id = generation

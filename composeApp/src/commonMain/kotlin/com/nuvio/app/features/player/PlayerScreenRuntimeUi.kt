@@ -165,6 +165,9 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi() {
                 playWhenReady = shouldPlay,
                 initialPositionMs = activeInitialPositionMs.takeIf { it > 0L },
                 initialPositionRequestKey = initialPositionRequestKey,
+                airPlayContentKey = airPlayContentKey(),
+                airPlayProgressFraction = activeInitialProgressFraction,
+                airPlayIsLive = isLiveTv || activeStreamType.equals("live", ignoreCase = true),
                 resizeMode = resizeMode,
                 onInitialPositionHandled = { key, handled ->
                     if (key == currentInitialPositionRequestKey()) {
@@ -248,6 +251,9 @@ private fun p2pConnectingPhaseLabel(phase: String): String = when (phase) {
         nuvio.composeapp.generated.resources.Res.string.player_torrent_starting_engine,
     )
 }
+
+private fun PlayerScreenRuntime.airPlayContentKey(): String =
+    "$activePlaybackIdentity:${activeVideoId.orEmpty()}:$activeSeasonNumber:$activeEpisodeNumber"
 
 private fun PlayerScreenRuntime.currentInitialPositionRequestKey(): String? {
     val positionMs = activeInitialPositionMs.takeIf { it > 0L } ?: return null
@@ -824,11 +830,12 @@ private fun PlayerScreenRuntime.RenderAirPlayAlternatives() {
     val episode = activeEpisodeNumber
     val addonId = activeProviderAddonId
     val logicalUrl = activeSourceUrl
+    val contentKey = airPlayContentKey()
     val mayUseAlternatives = activeTorrentInfoHash == null && activeSourceAudioUrl.isNullOrBlank() &&
         (type == "movie" || type == "series") && !video.isNullOrBlank() && !addonId.isNullOrBlank()
 
     LaunchedEffect(
-        controller, surfaceUrl, logicalUrl, type, video, season, episode, addonId, mayUseAlternatives, cachedState,
+        controller, surfaceUrl, logicalUrl, contentKey, type, video, season, episode, addonId, mayUseAlternatives, cachedState,
     ) {
         // This cache is shared across titles. Never infer identity from the provider or title text.
         // A missing/mismatched cache simply means the native player can try the primary source only.
@@ -842,6 +849,6 @@ private fun PlayerScreenRuntime.RenderAirPlayAlternatives() {
         val alternatives = if (mayUseAlternatives && addonId != null && sameContent) {
             selectAirPlayAlternativeUrls(cachedState.groups, addonId, logicalUrl, surfaceUrl)
         } else emptyList()
-        controller.setAirPlayAlternativeUrls(surfaceUrl, alternatives)
+        controller.setAirPlayAlternativeUrls(surfaceUrl, contentKey, alternatives)
     }
 }
