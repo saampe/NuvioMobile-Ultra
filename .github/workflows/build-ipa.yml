@@ -6,6 +6,7 @@ on:
       - feature/chromecast-hw-transcoding
       - fix/trakt-pkce-ios
       - feat/native-airplay-ios
+      - feat/airplay-refinement
     # None of these can change the iOS framework, so they must not start a three-hour
     # macOS build. Android sources are not on the iOS compile path at all.
     # An allowlist, not a denylist. paths-ignore only skips a run when every changed file
@@ -67,10 +68,10 @@ jobs:
         test "$(git rev-parse HEAD)" = "$BUILD_SHA"
 
     - name: Check AirPlay source policy
-      if: github.ref == 'refs/heads/feat/native-airplay-ios'
+      if: github.ref == 'refs/heads/feat/native-airplay-ios' || github.ref == 'refs/heads/feat/airplay-refinement'
       run: |
         set -euo pipefail
-        xcrun swiftc -frontend -parse iosApp/iosApp/Player/NativeAirPlaySession.swift iosApp/iosApp/Player/MPVPlayerBridge.swift
+        xcrun swiftc -frontend -parse iosApp/iosApp/Player/NativeAirPlaySession.swift iosApp/iosApp/Player/MPVPlayerBridge.swift iosApp/iosApp/Player/NowPlayingController.swift
         xcrun swiftc iosApp/iosApp/Player/AirPlaySource.swift scripts/airplay/AirPlaySourceChecks.swift -o "${RUNNER_TEMP}/airplay-checks"
         "${RUNNER_TEMP}/airplay-checks"
 

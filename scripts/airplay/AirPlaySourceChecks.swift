@@ -27,6 +27,17 @@ struct AirPlaySourceChecks {
         precondition(AirPlaySource.milliseconds(.infinity) == nil)
         precondition(AirPlaySource.milliseconds(-1) == nil)
         precondition(AirPlaySource.milliseconds(Double.greatestFiniteMagnitude) == nil)
+        let mp4 = "https://playback.example.invalid/movie.mp4?a=%2B"
+        let other = "https://playback.example.invalid/second.m3u8"
+        precondition(AirPlaySource.orderedAlternatives([opaque, mp4, other, signed, mp4, "http://example.invalid/x"], excluding: signed).map(\.absoluteString) == [other, mp4, opaque])
+        precondition(AirPlaySource.sameTimeline(100, 102))
+        precondition(!AirPlaySource.sameTimeline(100, 103))
+        precondition(AirPlaySource.canUseAlternate(position: 24, originalDuration: 100, alternateDuration: 101))
+        precondition(!AirPlaySource.canUseAlternate(position: 24, originalDuration: 100, alternateDuration: 300))
+        precondition(!AirPlaySource.canUseAlternate(position: 0, originalDuration: .infinity, alternateDuration: 120))
+        precondition(!AirPlaySource.canUseAlternate(position: 0, originalDuration: 120, alternateDuration: .infinity))
+        precondition(AirPlaySource.languageKey("eng") == AirPlaySource.languageKey("en-GB"))
+        precondition(AirPlaySource.languageKey("spa") == AirPlaySource.languageKey("es_MX"))
         print("AirPlay source eligibility and timeline checks passed")
     }
 }

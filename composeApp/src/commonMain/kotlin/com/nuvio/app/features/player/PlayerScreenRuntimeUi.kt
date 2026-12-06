@@ -8,6 +8,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.features.cast.ui.castingAvailable
 import com.nuvio.app.features.cast.ui.CastDevicePickerDialog
 import com.nuvio.app.features.cast.ui.CastDeliveryEffect
@@ -22,11 +25,13 @@ import com.nuvio.app.features.p2p.P2pStreamingState
 import com.nuvio.app.features.p2p.formatP2pMegabytes
 import com.nuvio.app.features.p2p.formatP2pSpeed
 import com.nuvio.app.isIos
+import com.nuvio.app.features.streams.StreamsRepository
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
 
 @Composable
 internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi() {
+    if (isIos) RenderAirPlayAlternatives()
     val runtime = this
     val displayedPositionMs = scrubbingPositionMs ?: playbackSnapshot.positionMs
     val isEpisode = activeSeasonNumber != null && activeEpisodeNumber != null
@@ -803,4 +808,40 @@ private fun isReceiverReachable(url: String, headers: Map<String, String>): Bool
         !host.startsWith("127.") &&
         host != "0.0.0.0" &&
         host != "[::1]"
+}
+
+
+@Composable
+private fun PlayerScreenRuntime.RenderAirPlayAlternatives() {
+    val cachedState by StreamsRepository.uiState.collectAsStateWithLifecycle()
+    val controller = playerController ?: return
+    val surfaceUrl = currentPlaybackSurfaceSourceUrl ?: return
+    if (playerControllerSourceUrl != surfaceUrl) return
+
+    val type = contentType ?: parentMetaType
+    val video = activeVideoId
+    val season = activeSeasonNumber
+    val episode = activeEpisodeNumber
+    val addonId = activeProviderAddonId
+    val logicalUrl = activeSourceUrl
+    val mayUseAlternatives = activeTorrentInfoHash == null && activeSourceAudioUrl.isNullOrBlank() &&
+        (type == "movie" || type == "series") && !video.isNullOrBlank() && !addonId.isNullOrBlank()
+
+    LaunchedEffect(
+        controller, surfaceUrl, logicalUrl, type, video, season, episode, addonId, mayUseAlternatives, cachedState,
+    ) {
+        // This cache is shared across titles. Never infer identity from the provider or title text.
+        // A missing/mismatched cache simply means the native player can try the primary source only.
+        val expected = video?.let {
+            setOf(
+                StreamsRepository.requestToken(type, it, season, episode, manualSelection = true),
+                StreamsRepository.requestToken(type, it, season, episode, manualSelection = false),
+            )
+        }.orEmpty()
+        val sameContent = cachedState.requestToken?.let { it in expected } == true
+        val alternatives = if (mayUseAlternatives && addonId != null && sameContent) {
+            selectAirPlayAlternativeUrls(cachedState.groups, addonId, logicalUrl, surfaceUrl)
+        } else emptyList()
+        controller.setAirPlayAlternativeUrls(surfaceUrl, alternatives)
+    }
 }

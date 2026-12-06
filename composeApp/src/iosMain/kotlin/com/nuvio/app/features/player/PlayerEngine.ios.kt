@@ -98,6 +98,10 @@ actual fun PlatformPlayerSurface(
                 bridge.seekBy(offsetMs)
             }
 
+            override fun setAirPlayAlternativeUrls(sourceUrl: String, urls: List<String>) {
+                bridge.setAirPlayAlternativeUrls(sourceUrl = sourceUrl, urls = urls)
+            }
+
             override fun retry() {
                 bridge.retry()
             }

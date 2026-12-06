@@ -4,7 +4,7 @@ import Foundation
 /// Main-queue owner for a single AVPlayer used only during native AirPlay.
 final class NativeAirPlaySession {
     enum Failure { case unavailable, timedOut, playbackFailed }
-    enum Event { case activated, disconnected, ended, intentChanged(Bool), failed(Failure) }
+    enum Event { case activated, disconnected, ended, intentChanged(Bool), playbackStateChanged, failed(Failure) }
     struct Track {
         let id: Int
         let name: String
@@ -19,8 +19,11 @@ final class NativeAirPlaySession {
     private var generation = UUID()
     private var hasVideo = false
     private var interrupted = false
-    private var handoff: (() -> (position: TimeInterval?, shouldPlay: Bool)?)?
+    private var handoff: ((Double) -> (position: TimeInterval?, shouldPlay: Bool)?)?
     private var initialSeekComplete = false
+    private var postStartTimeout: TimeInterval = 15
+    private var preferredAudio: String?
+    private var preferredSubtitle: String?
     private var playIntent: Bool?
     private var observations: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
@@ -42,7 +45,7 @@ final class NativeAirPlaySession {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
     }
 
-    func start(url: URL, handoff: @escaping () -> (position: TimeInterval?, shouldPlay: Bool)?) {
+    func start(url: URL, alternate: Bool, handoff: @escaping (Double) -> (position: TimeInterval?, shouldPlay: Bool)?) {
         dispatchPrecondition(condition: .onQueue(.main))
         stop()
         guard url.scheme?.lowercased() == "https", url.host != nil else {
@@ -50,6 +53,7 @@ final class NativeAirPlaySession {
             return
         }
         self.handoff = handoff
+        postStartTimeout = alternate ? 7 : 15
         phase = .loading
         let id = generation
         let asset = AVURLAsset(url: url)
@@ -72,6 +76,12 @@ final class NativeAirPlaySession {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == id else { return }
                 self.handleExternalPlayback()
+            }
+        })
+        observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == id, self.phase == .active else { return }
+                self.onEvent?(.playbackStateChanged)
             }
         })
         let center = NotificationCenter.default
@@ -105,7 +115,7 @@ final class NativeAirPlaySession {
         })
         // Re-evaluate the video-capable policy even for a route picked before opening Nuvio.
         try? Self.configureVideoAudioSession()
-        startDeadline(seconds: 20)
+        startDeadline(seconds: alternate ? 8 : 20)
         player.replaceCurrentItem(with: item)
         loadTrackGroups(for: item, generation: id)
     }
@@ -116,7 +126,7 @@ final class NativeAirPlaySession {
         guard !interrupted, initialSeekComplete, phase == .active || phase == .handingOff else { return }
         if playing {
             player.play()
-            if phase == .handingOff && deadline == nil { startDeadline(seconds: 15) }
+            if phase == .handingOff && deadline == nil { startDeadline(seconds: postStartTimeout) }
         } else {
             player.pause()
             if phase == .handingOff {
@@ -147,6 +157,8 @@ final class NativeAirPlaySession {
         legibleGroup = nil
         handoff = nil
         playIntent = nil
+        preferredAudio = nil
+        preferredSubtitle = nil
         initialSeekComplete = false
         hasVideo = false
         interrupted = false
@@ -174,6 +186,26 @@ final class NativeAirPlaySession {
         }
     }
 
+    func applyPreferredLanguages(audio: String?, subtitle: String?) {
+        preferredAudio = audio
+        preferredSubtitle = subtitle
+        selectPreferredTracksIfAvailable()
+    }
+
+    private func selectPreferredTracksIfAvailable() {
+        for (kind, language) in [(AVMediaCharacteristic.audible, preferredAudio), (.legible, preferredSubtitle)] {
+            guard let language, let group = group(for: kind), let item = player.currentItem else { continue }
+            let normalized = AirPlaySource.languageKey(language)
+            guard !normalized.isEmpty else { continue }
+            let matches = group.options.filter {
+                AirPlaySource.languageKey($0.extendedLanguageTag ?? $0.locale?.identifier ?? "") == normalized
+            }
+            if matches.count == 1 { item.select(matches[0], in: group) }
+        }
+        if audibleGroup != nil { preferredAudio = nil }
+        if legibleGroup != nil { preferredSubtitle = nil }
+    }
+
     private func group(for characteristic: AVMediaCharacteristic) -> AVMediaSelectionGroup? {
         switch characteristic {
         case .audible: return audibleGroup
@@ -192,6 +224,7 @@ final class NativeAirPlaySession {
                   self.player.currentItem === item else { return }
             self.audibleGroup = groups.0
             self.legibleGroup = groups.1
+            self.selectPreferredTracksIfAvailable()
         }
     }
 
@@ -211,7 +244,7 @@ final class NativeAirPlaySession {
             let id = generation
             handoff = nil
             phase = .handingOff
-            guard let snapshot = takeSnapshot() else {
+            guard let snapshot = takeSnapshot(item.duration.seconds) else {
                 if generation == id { finish(.failed(.unavailable)) }
                 return
             }

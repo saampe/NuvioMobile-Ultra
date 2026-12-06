@@ -3,6 +3,7 @@ import UIKit
 import MediaPlayer
 
 final class PlayerNowPlayingController {
+    private static weak var currentPublisher: PlayerNowPlayingController?
     private struct Metadata {
         var title: String?
         var subtitle: String?
@@ -24,7 +25,7 @@ final class PlayerNowPlayingController {
     private weak var owner: MPVPlayerViewController?
     private var metadata = Metadata()
     private var playbackState = PlaybackState()
-    private var currentArtworkImage: UIImage?
+    private var currentArtwork: MPMediaItemArtwork?
     private var currentArtworkURL: String?
     private var artworkTask: URLSessionDataTask?
     private var remoteTargets: [RemoteCommandTarget] = []
@@ -60,7 +61,7 @@ final class PlayerNowPlayingController {
 
         if normalizedArtworkUrl != currentArtworkURL {
             currentArtworkURL = normalizedArtworkUrl
-            currentArtworkImage = nil
+            currentArtwork = nil
             artworkTask?.cancel()
             artworkTask = nil
 
@@ -70,7 +71,7 @@ final class PlayerNowPlayingController {
             }
 
             if let cached = artworkCache.object(forKey: urlString as NSString) {
-                currentArtworkImage = cached
+                setCurrentArtwork(cached)
                 applyNowPlayingInfo()
                 return
             }
@@ -86,7 +87,7 @@ final class PlayerNowPlayingController {
                 self.artworkCache.setObject(image, forKey: urlString as NSString)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentArtworkURL == urlString else { return }
-                    self.currentArtworkImage = image
+                    self.setCurrentArtwork(image)
                     self.applyNowPlayingInfo()
                 }
             }
@@ -124,18 +125,26 @@ final class PlayerNowPlayingController {
     func clear() {
         artworkTask?.cancel()
         artworkTask = nil
-        currentArtworkImage = nil
+        currentArtwork = nil
         currentArtworkURL = nil
         metadata = Metadata()
         playbackState = PlaybackState()
-        DispatchQueue.main.async {
+        let clearIfOwned = { [weak self] in
+            guard let self, Self.currentPublisher === self else { return }
+            Self.currentPublisher = nil
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
+        if Thread.isMainThread { clearIfOwned() }
+        else { DispatchQueue.main.async(execute: clearIfOwned) }
     }
 
     func invalidate() {
         clear()
         removeRemoteCommandTargets()
+    }
+
+    private func setCurrentArtwork(_ image: UIImage) {
+        currentArtwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
     }
 
     private func applyNowPlayingInfo() {
@@ -156,10 +165,11 @@ final class PlayerNowPlayingController {
                 self.playbackState.isPlaying ? self.playbackState.playbackSpeed : 0.0
             )
             info[MPNowPlayingInfoPropertyIsLiveStream] = self.playbackState.durationMs <= 0
-            if let artwork = self.currentArtworkImage {
-                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+            if let artwork = self.currentArtwork {
+                info[MPMediaItemPropertyArtwork] = artwork
             }
 
+            Self.currentPublisher = self
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
 

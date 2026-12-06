@@ -16,6 +16,48 @@ enum AirPlaySource {
         }
     }
 
+    /// The caller has already restricted these to the same content and add-on.
+    /// Rank direct HLS/static Apple containers before unspecified HTTPS endpoints.
+    static func orderedAlternatives(_ raw: [String], excluding current: String) -> [URL] {
+        var seen = Set([current])
+        let candidates: [(order: Int, url: URL)] = raw.prefix(12).enumerated().compactMap { offset, value in
+            guard seen.insert(value).inserted, let url = directURL(value, audioURL: nil, headers: [:]) else { return nil }
+            let rank: Int
+            switch url.pathExtension.lowercased() {
+            case "m3u8": rank = 0
+            case "mp4", "mov", "m4v": rank = 1
+            default: rank = 2
+            }
+            return (rank * 12 + offset, url)
+        }
+        return candidates.sorted { $0.order < $1.order }.prefix(3).map { $0.url }
+    }
+
+    static func sameTimeline(_ source: Double, _ alternate: Double) -> Bool {
+        source.isFinite && alternate.isFinite && source > 0 && alternate > 0
+            && abs(source - alternate) <= 2
+    }
+
+    static func canUseAlternate(position: Double, originalDuration: Double, alternateDuration: Double) -> Bool {
+        guard position.isFinite, originalDuration.isFinite, originalDuration > 0,
+              alternateDuration.isFinite, alternateDuration > 0 else { return false }
+        return position <= 1 || sameTimeline(originalDuration, alternateDuration)
+    }
+
+    static func languageKey(_ tag: String) -> String {
+        let base = tag.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+        switch base {
+        case "eng": return "en"
+        case "spa": return "es"
+        case "swe": return "sv"
+        case "fra", "fre": return "fr"
+        case "deu", "ger": return "de"
+        case "jpn": return "ja"
+        case "por": return "pt"
+        default: return base
+        }
+    }
+
     // Without a shared VOD timeline, retain the native live edge; never seek by
     // position on a live or unknown-duration item.
     static func resumePosition(_ position: Double?, duration: Double) -> Double? {

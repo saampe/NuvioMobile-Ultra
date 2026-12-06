@@ -10,6 +10,7 @@ import platform.UIKit.UIViewController
 interface NuvioPlayerBridge {
     fun createPlayerViewController(): UIViewController
     fun loadFile(url: String)
+    fun setAirPlayAlternativeUrls(sourceUrl: String, urls: List<String>)
     fun loadFileWithAudio(
         videoUrl: String,
         audioUrl: String?,
